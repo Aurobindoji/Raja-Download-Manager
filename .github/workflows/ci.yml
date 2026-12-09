@@ -39,8 +39,21 @@ jobs:
           node --check "browser-extension/background.js"
           node --check "browser-extension/content.js"
           $extension = Get-Content "browser-extension/manifest.json" -Raw | ConvertFrom-Json
-          if ($extension.version -ne "0.4.0" -or "nativeMessaging" -notin $extension.permissions) {
-            throw "Browser extension is missing the native-messaging bridge permission."
+          if ($extension.version -ne "0.4.1" -or "nativeMessaging" -notin $extension.permissions) {
+            throw "Browser extension is missing expected version (0.4.1) or native-messaging bridge permission."
+          }
+          if (-not $extension.key) {
+            throw "Browser extension manifest.json is missing its pinned public key."
+          }
+          $keyBytes = [Convert]::FromBase64String($extension.key)
+          $sha256 = [System.Security.Cryptography.SHA256]::Create()
+          $keyHash = $sha256.ComputeHash($keyBytes)
+          $derivedExtensionId = -join ($keyHash[0..15] | ForEach-Object {
+            [char](97 + (($_ -shr 4) -band 0x0F)) + [char](97 + ($_ -band 0x0F))
+          })
+          $expectedExtensionId = "ibngbpcefenejfcmjnkiegolfalbcdlk"
+          if ($derivedExtensionId -ne $expectedExtensionId) {
+            throw "Browser extension key produces ID '$derivedExtensionId', expected '$expectedExtensionId'."
           }
           $manifest = Get-Content "Cargo.toml" -Raw
           if ($manifest -notmatch '(?m)^version = "([^"]+)"') {
@@ -56,7 +69,7 @@ jobs:
           }
           if ($installer -notmatch 'NativeMessagingHosts' -or
               $installer -notmatch 'com\.raja\.browser\.json' -or
-              $installer -notmatch 'chrome-extension://fgloankgfdmmebbalhnnloijbeihdbgc/' -or
+              $installer -notmatch "chrome-extension://$expectedExtensionId/" -or
               $installer -notmatch 'Raja Download Manager".*--background') {
             throw "installer/Raja.iss is missing native messaging or tray startup registration."
           }

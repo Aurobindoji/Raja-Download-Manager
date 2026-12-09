@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Raja Download Manager",
-  "version": "0.4.0",
+  "version": "0.4.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoAyRcjtjAHp+NSXVW1PlU2FK1O/OcMPEpd8ukOc3/mm6MrA+X600Oj8eDgqPgO/Z8+wLpMik8x6rNUbCMzSdZGIk4TaoPQin66+DYNNvAwl/5gb5Du2MRIvgy/pWD775J1kM7tZy67Ikj8XIeTlNTuyAhf+bSvDb0Rl++7Q0Z3ttJfHT6xWfH+0RH5mXavjPkIayBnaF2uoKSCM/sus913kgXXs4urwB4a2d+nTOC9lcUYFH2JYq5K+WQGat47OlUHtTe9vI7lhkuGCDT7Vi2PsMLoeceHXohJpKAeflKxJjayF5v27sGySmOe/iEWTRjI1m8QwZGqUPNo849DPCKQIDAQAB",
   "description": "Send links, videos and browser downloads to the RAJA Download Manager.",
   "icons": {
     "16": "icon16.png",

@@ -218,6 +218,30 @@ function sendToRaja(candidate, kind, callback = () => {}, meta = {}) {
       if (chrome.runtime.lastError) {
         const handoff = new URL("raja://download");
         handoff.searchParams.set("url", url.href);
+        if (kind === "http" || kind === "video") {
+          handoff.searchParams.set("kind", kind);
+        }
+        if (Number.isInteger(meta.maxHeight) && meta.maxHeight >= 144 && meta.maxHeight <= 2160) {
+          handoff.searchParams.set("max_height", String(meta.maxHeight));
+        }
+        if (typeof meta.title === "string" && meta.title.trim()) {
+          handoff.searchParams.set("title", meta.title.trim());
+        }
+        if (typeof meta.container === "string" && meta.container.trim()) {
+          handoff.searchParams.set("container", meta.container.trim());
+        }
+        if (typeof meta.description === "string" && meta.description.trim()) {
+          handoff.searchParams.set("description", meta.description.trim());
+        }
+        if (Number.isFinite(meta.fileSize) && meta.fileSize > 0) {
+          handoff.searchParams.set("file_size", String(Math.round(meta.fileSize)));
+        }
+        if (typeof meta.fileName === "string" && meta.fileName.trim()) {
+          handoff.searchParams.set("file_name", meta.fileName.trim());
+        }
+        if (meta.subtitles) {
+          handoff.searchParams.set("subtitles", "1");
+        }
         chrome.tabs.create({ url: handoff.href }, () => {
           callback({
             ok: !chrome.runtime.lastError,

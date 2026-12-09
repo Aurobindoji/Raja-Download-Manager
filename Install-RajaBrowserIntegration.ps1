@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Force,
-    [string]$ExtensionId = "fgloankgfdmmebbalhnnloijbeihdbgc"
+    [string]$ExtensionId = "ibngbpcefenejfcmjnkiegolfalbcdlk"
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,12 +30,16 @@ Set-Item -Path $commandKey -Value $command
 $hostExecutable = Join-Path $PSScriptRoot "raja-browser-host.exe"
 if (Test-Path -LiteralPath $hostExecutable -PathType Leaf) {
     $manifestPath = Join-Path $PSScriptRoot "com.raja.browser.json"
+    $allowedOrigins = @("chrome-extension://$ExtensionId/")
+    if ($ExtensionId -ne "fgloankgfdmmebbalhnnloijbeihdbgc") {
+        $allowedOrigins += "chrome-extension://fgloankgfdmmebbalhnnloijbeihdbgc/"
+    }
     $manifest = @{
         name = "com.raja.browser"
         description = "RAJA browser download bridge"
         path = $hostExecutable
         type = "stdio"
-        allowed_origins = @("chrome-extension://$ExtensionId/")
+        allowed_origins = $allowedOrigins
     } | ConvertTo-Json -Compress
     [System.IO.File]::WriteAllText($manifestPath, $manifest, [System.Text.UTF8Encoding]::new($false))
 

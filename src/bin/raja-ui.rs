@@ -447,7 +447,7 @@ impl DownloadCategory {
 
 impl RajaUi {
     fn new(
-        initial_url: Option<String>,
+        initial_request: Option<LaunchRequest>,
         launch_error: Option<String>,
         #[cfg(windows)] tray: tray::TrayHandle,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -495,9 +495,6 @@ impl RajaUi {
             .map(PathBuf::from)
             .filter(|directory| directory.is_dir())
             .unwrap_or(default_directory);
-        let suggested_output = initial_url
-            .as_deref()
-            .map(|url| default_download_directory.join(suggested_filename(url)));
         let current_executable = std::env::current_exe()?;
         let executable_name = if cfg!(windows) {
             "raja-core.exe"
@@ -510,30 +507,86 @@ impl RajaUi {
             .join(executable_name);
         let (output_tx, output_rx) = mpsc::channel();
         let default_download_dir_str = default_download_directory.to_string_lossy().into_owned();
-        let initial_cat = suggested_output
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .map(AddFileCategory::from_filename)
-            .unwrap_or(AddFileCategory::Video);
-        let initial_cat_dir = category_directory_path(&default_download_dir_str, initial_cat);
+        let mut initial_url = String::new();
+        let mut initial_output = String::new();
+        let mut output_suggested = false;
+        let mut video_page_download = false;
+        let mut initial_cat = AddFileCategory::Video;
+        let mut initial_cat_dir = category_directory_path(&default_download_dir_str, initial_cat);
+        let mut add_description = String::new();
+        let mut add_dialog_max_height = None;
+        let mut add_dialog_subtitles = false;
+        let mut add_dialog_file_size = None;
+        let show_add_dialog = initial_request.is_some();
+
+        if let Some(request) = initial_request {
+            let is_video = match request.kind.as_deref() {
+                Some("video") => true,
+                Some("http") => false,
+                _ => is_likely_video_page_url(&request.url),
+            };
+            let ext = request
+                .container
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .filter(|c| matches!(c.as_str(), "mp4" | "mkv" | "webm" | "mp3" | "m4a"))
+                .unwrap_or_else(|| "mp4".to_owned());
+            let is_audio_extract = matches!(ext.as_str(), "mp3" | "m4a");
+            let browser_file_name = request
+                .file_name
+                .as_deref()
+                .map(sanitize_windows_filename)
+                .filter(|name| !name.is_empty() && !is_video);
+            let file_name = if let Some(name) = browser_file_name {
+                name
+            } else if let Some(raw_title) = request.title.as_deref() {
+                let clean_stem = sanitize_windows_filename(raw_title);
+                format!("{clean_stem}.{ext}")
+            } else if is_video {
+                browser_suggested_filename(&request.url, true)
+            } else {
+                suggested_filename(&request.url)
+            };
+            let cat = if is_video {
+                if is_audio_extract {
+                    AddFileCategory::Music
+                } else {
+                    AddFileCategory::Video
+                }
+            } else {
+                AddFileCategory::from_filename(&file_name)
+            };
+            let cat_dir = category_directory_path(&default_download_dir_str, cat);
+            let output_path = PathBuf::from(&cat_dir).join(&file_name);
+            let has_explicit_meta = request.title.is_some()
+                || request.file_name.is_some()
+                || request.container.is_some()
+                || request.max_height.is_some();
+            initial_url = request.url;
+            initial_output = output_path.to_string_lossy().into_owned();
+            output_suggested = !has_explicit_meta;
+            video_page_download = is_video;
+            initial_cat = cat;
+            initial_cat_dir = cat_dir;
+            add_description = request.description.unwrap_or_default();
+            add_dialog_max_height = request.max_height;
+            add_dialog_subtitles = request.subtitles && !is_audio_extract;
+            add_dialog_file_size = request.file_size;
+        }
         let (default_torrent_root, default_torrent_files) = default_sample_torrent_tree();
         let mut app = Self {
-            url: initial_url.clone().unwrap_or_default(),
-            output: suggested_output
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            output_suggested: suggested_output.is_some(),
-            video_page_download: false,
+            url: initial_url,
+            output: initial_output,
+            output_suggested,
+            video_page_download,
             sha256: String::new(),
             add_dialog_category: initial_cat,
             add_category_dir: initial_cat_dir,
             add_remember_category_path: false,
-            add_description: String::new(),
-            add_dialog_max_height: None,
-            add_dialog_subtitles: false,
-            add_dialog_file_size: None,
+            add_description,
+            add_dialog_max_height,
+            add_dialog_subtitles,
+            add_dialog_file_size,
             add_probe: AddProbe::default(),
             add_error: None,
             last_core_error: None,
@@ -571,7 +624,7 @@ impl RajaUi {
             last_refresh: Instant::now() - Duration::from_secs(2),
             category: DownloadCategory::All,
             selected_download: None,
-            show_add_dialog: initial_url.is_some(),
+            show_add_dialog,
             show_torrent_dialog: false,
             show_active_progress_dialog: false,
             active_progress_download_id: None,
@@ -8362,9 +8415,38 @@ fn use_saved_video_info(mut arguments: Vec<String>, info: Option<&std::path::Pat
     arguments
 }
 
-fn parse_launch_url(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchRequest {
+    url: String,
+    kind: Option<String>,
+    max_height: Option<u32>,
+    title: Option<String>,
+    container: Option<String>,
+    description: Option<String>,
+    file_size: Option<u64>,
+    file_name: Option<String>,
+    subtitles: bool,
+}
+
+impl LaunchRequest {
+    fn from_url(url: String) -> Self {
+        Self {
+            url,
+            kind: None,
+            max_height: None,
+            title: None,
+            container: None,
+            description: None,
+            file_size: None,
+            file_name: None,
+            subtitles: false,
+        }
+    }
+}
+
+fn parse_launch_request(
     arguments: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<LaunchRequest>, String> {
     let mut arguments = arguments.into_iter();
     let Some(argument) = arguments.next() else {
         return Ok(None);
@@ -8378,7 +8460,8 @@ fn parse_launch_url(
         if arguments.next().is_some() {
             return Err("Unexpected arguments after --add-url.".to_owned());
         }
-        return validate_external_url(&url).map(Some);
+        return validate_external_url(&url)
+            .map(|validated| Some(LaunchRequest::from_url(validated)));
     }
 
     let protocol_url = argument
@@ -8402,7 +8485,60 @@ fn parse_launch_url(
     if urls.next().is_some() {
         return Err("The Raja browser link contains more than one URL.".to_owned());
     }
-    validate_external_url(&url).map(Some)
+    let validated_url = validate_external_url(&url)?;
+    let mut request = LaunchRequest::from_url(validated_url);
+    for (key, value) in parsed.query_pairs() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match key.as_ref() {
+            "kind" if matches!(trimmed, "http" | "video") => {
+                request.kind = Some(trimmed.to_owned());
+            }
+            "max_height" => {
+                if let Ok(height) = trimmed.parse::<u32>()
+                    && (144..=2160).contains(&height)
+                {
+                    request.max_height = Some(height);
+                }
+            }
+            "title" => {
+                request.title = Some(trimmed.to_owned());
+            }
+            "container" => {
+                let lower = trimmed.to_ascii_lowercase();
+                if matches!(lower.as_str(), "mp4" | "mkv" | "webm" | "mp3" | "m4a") {
+                    request.container = Some(trimmed.to_owned());
+                }
+            }
+            "description" => {
+                request.description = Some(trimmed.to_owned());
+            }
+            "file_size" => {
+                if let Ok(size) = trimmed.parse::<u64>()
+                    && size > 0
+                {
+                    request.file_size = Some(size);
+                }
+            }
+            "file_name" if trimmed.chars().count() <= 255 => {
+                request.file_name = Some(trimmed.to_owned());
+            }
+            "subtitles" => {
+                request.subtitles = matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true");
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(request))
+}
+
+#[cfg(test)]
+fn parse_launch_url(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Option<String>, String> {
+    parse_launch_request(arguments).map(|request| request.map(|req| req.url))
 }
 
 fn validate_external_url(url: &str) -> Result<String, String> {
@@ -10515,22 +10651,34 @@ impl Drop for SingleInstance {
     }
 }
 
-/// Hands a URL from a second launch (`--add-url`, `raja://` link) to the
-/// already-running Raja through the browser inbox it watches, so the link is
-/// not lost when Raja is sitting in the system tray.
-fn forward_url_to_running_instance(url: &str) -> Result<(), String> {
+/// Hands a URL and any metadata from a second launch (`--add-url`, `raja://`
+/// link) to the already-running Raja through the browser inbox it watches, so
+/// the link is not lost when Raja is sitting in the system tray.
+fn forward_launch_request_to_running_instance(launch: &LaunchRequest) -> Result<(), String> {
     let database = raja_core::app::default_database_path().map_err(|error| error.to_string())?;
     let inbox = database
         .parent()
         .ok_or_else(|| "Raja database has no parent folder.".to_owned())?
         .join("browser-inbox");
     std::fs::create_dir_all(&inbox).map_err(|error| error.to_string())?;
-    let kind = if is_likely_video_page_url(url) {
-        "video"
-    } else {
-        "http"
-    };
-    let request = serde_json::json!({ "url": url, "kind": kind });
+    let kind = launch.kind.as_deref().unwrap_or_else(|| {
+        if is_likely_video_page_url(&launch.url) {
+            "video"
+        } else {
+            "http"
+        }
+    });
+    let request = serde_json::json!({
+        "url": launch.url,
+        "kind": kind,
+        "max_height": launch.max_height,
+        "title": launch.title,
+        "container": launch.container,
+        "description": launch.description,
+        "file_size": launch.file_size,
+        "file_name": launch.file_name,
+        "subtitles": launch.subtitles,
+    });
     let bytes = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10556,8 +10704,8 @@ fn main() -> eframe::Result<()> {
             {
                 arguments.next();
             }
-            if let Ok(Some(url)) = parse_launch_url(arguments) {
-                forward_url_to_running_instance(&url)
+            if let Ok(Some(request)) = parse_launch_request(arguments) {
+                forward_launch_request_to_running_instance(&request)
                     .map_err(|error| eframe::Error::AppCreation(error.into()))?;
             }
             return Ok(());
@@ -10567,16 +10715,19 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     let tray = tray::TrayHandle::new().map_err(|error| eframe::Error::AppCreation(error.into()))?;
 
-    let mut arguments = std::env::args_os().skip(1);
+    let mut arguments = std::env::args_os().skip(1).peekable();
     let background = arguments
-        .next()
+        .peek()
         .is_some_and(|argument| argument == "--background");
-    let (initial_url, launch_error) = match parse_launch_url(arguments) {
-        Ok(url) => (url, None),
+    if background {
+        arguments.next();
+    }
+    let (initial_request, launch_error) = match parse_launch_request(arguments) {
+        Ok(request) => (request, None),
         Err(error) => (None, Some(error)),
     };
     let app = RajaUi::new(
-        initial_url,
+        initial_request,
         launch_error,
         #[cfg(windows)]
         tray,
@@ -10704,12 +10855,12 @@ mod tests {
     use super::{
         DownloadCategory, ProgressSample, UiLanguage, VideoStreams, browser_suggested_filename,
         content_disposition_file_name, explain_engine_error, explain_ytdlp_error, finished_timing,
-        format_duration, last_attempt_label, lossy_lines, parse_launch_url, parse_server_url_line,
-        parse_video_error_line, parse_video_output_line, parse_video_progress_line,
-        parse_video_size_line, queueable_download_ids, suggested_filename, time_left_label,
-        transfer_rate_label, use_saved_video_info, video_extraction_arguments,
-        video_extraction_arguments_for_height, video_extraction_arguments_with_options,
-        video_job_arguments, video_output_template,
+        format_duration, last_attempt_label, lossy_lines, parse_launch_request, parse_launch_url,
+        parse_server_url_line, parse_video_error_line, parse_video_output_line,
+        parse_video_progress_line, parse_video_size_line, queueable_download_ids,
+        suggested_filename, time_left_label, transfer_rate_label, use_saved_video_info,
+        video_extraction_arguments, video_extraction_arguments_for_height,
+        video_extraction_arguments_with_options, video_job_arguments, video_output_template,
     };
     use raja_core::storage::DownloadSummary;
     use std::ffi::OsString;
@@ -11154,6 +11305,56 @@ mod tests {
             parse_launch_url([OsString::from(protocol_link.to_string())]).unwrap(),
             Some("https://example.com/a%20file.zip?x=1&y=two".to_owned())
         );
+    }
+
+    #[test]
+    fn preserves_metadata_from_browser_protocol_fallback_link() {
+        let mut protocol_link = reqwest::Url::parse("raja://download").unwrap();
+        protocol_link
+            .query_pairs_mut()
+            .append_pair("url", "https://www.youtube.com/watch?v=RLYFDx12345")
+            .append_pair("kind", "video")
+            .append_pair("max_height", "2160")
+            .append_pair("title", "हिन्दी टेस्ट वीडियो")
+            .append_pair("container", "MKV")
+            .append_pair("description", "MKV, 2160p 4K, HDR (1.20 GB)")
+            .append_pair("file_size", "1288490188")
+            .append_pair("subtitles", "1");
+        let parsed = parse_launch_request([OsString::from(protocol_link.to_string())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.url, "https://www.youtube.com/watch?v=RLYFDx12345");
+        assert_eq!(parsed.kind.as_deref(), Some("video"));
+        assert_eq!(parsed.max_height, Some(2160));
+        assert_eq!(parsed.title.as_deref(), Some("हिन्दी टेस्ट वीडियो"));
+        assert_eq!(parsed.container.as_deref(), Some("MKV"));
+        assert_eq!(
+            parsed.description.as_deref(),
+            Some("MKV, 2160p 4K, HDR (1.20 GB)")
+        );
+        assert_eq!(parsed.file_size, Some(1_288_490_188));
+        assert!(parsed.subtitles);
+    }
+
+    #[test]
+    fn ignores_invalid_optional_metadata_in_protocol_link() {
+        let mut protocol_link = reqwest::Url::parse("raja://download").unwrap();
+        protocol_link
+            .query_pairs_mut()
+            .append_pair("url", "https://example.com/clip")
+            .append_pair("kind", "exec")
+            .append_pair("max_height", "99999")
+            .append_pair("container", "exe")
+            .append_pair("file_size", "0")
+            .append_pair("subtitles", "false");
+        let parsed = parse_launch_request([OsString::from(protocol_link.to_string())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.kind, None);
+        assert_eq!(parsed.max_height, None);
+        assert_eq!(parsed.container, None);
+        assert_eq!(parsed.file_size, None);
+        assert!(!parsed.subtitles);
     }
 
     #[test]

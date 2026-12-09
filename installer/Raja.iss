@@ -1,5 +1,5 @@
 #define MyAppName "RAJA Download Manager"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppPublisher "RAJA contributors"
 
 [Setup]
@@ -61,7 +61,8 @@ Type: files; Name: "{app}\com.raja.browser.json"
 [Code]
 const
   BrowserHostName = 'com.raja.browser';
-  BrowserExtensionOrigin = 'chrome-extension://fgloankgfdmmebbalhnnloijbeihdbgc/';
+  BrowserExtensionOrigin = 'chrome-extension://ibngbpcefenejfcmjnkiegolfalbcdlk/';
+  LegacyBrowserExtensionOrigin = 'chrome-extension://fgloankgfdmmebbalhnnloijbeihdbgc/';
 
 function HexDigit(Value: Integer): Char;
 begin
@@ -139,7 +140,8 @@ begin
     ManifestContents :=
       '{"name":"' + BrowserHostName +
       '","description":"RAJA browser download bridge","path":"' + HostPath +
-      '","type":"stdio","allowed_origins":["' + BrowserExtensionOrigin + '"]}';
+      '","type":"stdio","allowed_origins":["' + BrowserExtensionOrigin +
+      '","' + LegacyBrowserExtensionOrigin + '"]}';
     if not SaveStringToFile(ManifestPath, ManifestContents, False) then
       RaiseException('Could not write the RAJA browser bridge manifest.');
 

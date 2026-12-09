@@ -17,3 +17,20 @@ if (Test-Path -LiteralPath $protocolKey) {
 } else {
     Write-Output "Raja browser link handling is not registered."
 }
+
+$manifestPath = Join-Path $PSScriptRoot "com.raja.browser.json"
+foreach ($browserReg in @(
+    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.raja.browser",
+    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.raja.browser",
+    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.raja.browser"
+)) {
+    if (Test-Path -LiteralPath $browserReg) {
+        $existing = (Get-Item -LiteralPath $browserReg).GetValue("")
+        if ($existing -and $existing -eq $manifestPath) {
+            Remove-Item -LiteralPath $browserReg -Recurse -Force
+        }
+    }
+}
+if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+    Remove-Item -LiteralPath $manifestPath -Force
+}

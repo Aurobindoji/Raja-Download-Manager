@@ -29,6 +29,22 @@
       overflow: hidden;
       user-select: none;
     }
+    .drag-handle {
+      box-sizing: border-box;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      border-right: 1px solid rgba(255, 255, 255, 0.25);
+      background: rgba(0, 0, 0, 0.14);
+      color: rgba(255, 255, 255, 0.9);
+      font: 700 11px/1 Arial, sans-serif;
+      cursor: grab;
+    }
+    .drag-handle:active {
+      cursor: grabbing;
+      background: rgba(0, 0, 0, 0.25);
+    }
     .main-btn {
       box-sizing: border-box;
       display: inline-flex;
@@ -91,9 +107,28 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       padding: 2px 8px 6px 14px;
       border-bottom: 1px solid #3c3c3e;
       margin-bottom: 3px;
+    }
+    .subs-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: #d4d4d8;
+      font: 500 12px/1.2 "Segoe UI", Tahoma, Arial, sans-serif;
+      cursor: pointer;
+      user-select: none;
+    }
+    .subs-toggle input {
+      margin: 0;
+      cursor: pointer;
+    }
+    .section-divider {
+      height: 1px;
+      margin: 4px 12px;
+      background: #3c3c3e;
     }
     .download-all-btn {
       border: 0;
@@ -164,6 +199,11 @@
   const bar = document.createElement("div");
   bar.className = "floating-bar";
 
+  const dragHandle = document.createElement("span");
+  dragHandle.className = "drag-handle";
+  dragHandle.textContent = "⋮";
+  dragHandle.title = "Drag button";
+
   const button = document.createElement("button");
   button.type = "button";
   button.className = "main-btn";
@@ -180,7 +220,7 @@
   closeBarBtn.textContent = "✕";
   closeBarBtn.title = "Close download button";
 
-  bar.append(button, closeBarBtn);
+  bar.append(dragHandle, button, closeBarBtn);
 
   const formatsMenu = document.createElement("div");
   formatsMenu.className = "formats";
@@ -188,7 +228,42 @@
 
   let dismissedForUrl = null;
   let prefetchedUrl = null;
+  let lastKnownUrl = window.location.href;
+  let includeSubtitles = false;
+  let customOffset = { x: 12, y: 12 };
+  let dragState = null;
   const urlFormatsCache = new Map();
+  const urlTitleCache = new Map();
+  const SUPPORTED_HEIGHTS = [2160, 1440, 1080, 720, 480, 360, 240, 144];
+
+  dragHandle.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const activeVideo = getActiveVideo();
+    if (!activeVideo) return;
+    dragState = {
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: customOffset.x,
+      originY: customOffset.y
+    };
+    dragHandle.setPointerCapture?.(e.pointerId);
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!dragState) return;
+    const activeVideo = getActiveVideo();
+    if (!activeVideo) return;
+    const maxX = Math.max(12, activeVideo.rect.width - 190);
+    const maxY = Math.max(12, activeVideo.rect.height - 38);
+    customOffset = {
+      x: Math.min(maxX, Math.max(4, dragState.originX + (e.clientX - dragState.startX))),
+      y: Math.min(maxY, Math.max(4, dragState.originY + (e.clientY - dragState.startY)))
+    };
+    updatePosition();
+  });
+  window.addEventListener("pointerup", () => {
+    dragState = null;
+  });
 
   closeBarBtn.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -197,9 +272,48 @@
     host.style.display = "none";
   });
 
+  function getYouTubeVideoId(href) {
+    try {
+      const parsed = new URL(href);
+      const hostName = parsed.hostname.toLowerCase();
+      if (!hostName.includes("youtube.com") && !hostName.includes("youtu.be")) {
+        return null;
+      }
+      if (hostName.includes("youtu.be")) {
+        return parsed.pathname.split("/").filter(Boolean)[0] || null;
+      }
+      const v = parsed.searchParams.get("v");
+      if (v) return v;
+      const match = parsed.pathname.match(/^\/(?:shorts|live|embed)\/([^/?#]+)/);
+      return match ? match[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function formatSizeBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "";
+    const gb = 1024 * 1024 * 1024;
+    const mb = 1024 * 1024;
+    if (bytes >= gb) {
+      return `${(bytes / gb).toFixed(2)} GB`;
+    }
+    if (bytes >= mb) {
+      return `${(bytes / mb).toFixed(1)} MB`;
+    }
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+
   function getFullVideoTitle() {
+    const cachedTitle = urlTitleCache.get(window.location.href);
+    const isShorts = window.location.pathname.startsWith("/shorts/");
     const raw =
-      document.querySelector("h1.ytd-watch-metadata yt-formatted-string")?.textContent ||
+      (isShorts
+        ? document.querySelector("ytd-reel-video-renderer[is-active] h2.title")?.textContent ||
+          document.querySelector("ytd-reel-video-renderer[is-active] yt-shorts-video-title-view-model")?.textContent ||
+          document.querySelector("yt-shorts-video-title-view-model")?.textContent
+        : document.querySelector("h1.ytd-watch-metadata yt-formatted-string")?.textContent) ||
+      cachedTitle ||
       document.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
       document.title ||
       "Video";
@@ -217,6 +331,8 @@
     }
     const dur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 240;
     const kbpsByHeight = {
+      2160: 14000,
+      1440: 6500,
       1080: 2150,
       720: 950,
       480: 540,
@@ -232,6 +348,7 @@
     const heightsSet = new Set();
     const sizeByHeight = new Map();
     let hasHdr = false;
+    const currentVideoId = getYouTubeVideoId(window.location.href);
 
     try {
       const scripts = document.querySelectorAll("script");
@@ -240,10 +357,14 @@
         if (!text.includes("adaptiveFormats") && !text.includes("ytInitialPlayerResponse")) {
           continue;
         }
+        // On YouTube SPA navigation, ignore stale scripts from a previous video.
+        if (currentVideoId && !text.includes(`"videoId":"${currentVideoId}"`)) {
+          continue;
+        }
         const heightMatches = text.matchAll(/"height"\s*:\s*(\d{3,4})/g);
         for (const match of heightMatches) {
           const h = Number(match[1]);
-          if ([144, 240, 360, 480, 720, 1080].includes(h)) {
+          if (SUPPORTED_HEIGHTS.includes(h)) {
             heightsSet.add(h);
           }
         }
@@ -253,7 +374,7 @@
         for (const match of sizeMatches) {
           const len = Number(match[1] || match[4]);
           const h = Number(match[2] || match[3]);
-          if ([144, 240, 360, 480, 720, 1080].includes(h) && len > 0) {
+          if (SUPPORTED_HEIGHTS.includes(h) && len > 0) {
             const audioAdd = Math.round(len * 0.14);
             const total = len + audioAdd;
             if (!sizeByHeight.has(h) || total > sizeByHeight.get(h)) {
@@ -263,8 +384,7 @@
         }
         if (
           text.includes("COLOR_TRANSFER_SMPTEST2084") ||
-          text.includes("COLOR_TRANSFER_ARIB_STD_B67") ||
-          text.includes("HDR")
+          text.includes("COLOR_TRANSFER_ARIB_STD_B67")
         ) {
           hasHdr = true;
         }
@@ -274,8 +394,9 @@
     }
 
     if (activeVideoEl && activeVideoEl.videoHeight >= 144) {
-      for (const h of [1080, 720, 480, 360, 240, 144]) {
-        if (h <= Math.max(activeVideoEl.videoHeight, 1080)) {
+      const cap = Math.max(activeVideoEl.videoHeight, 1080);
+      for (const h of SUPPORTED_HEIGHTS) {
+        if (h <= cap) {
           heightsSet.add(h);
         }
       }
@@ -288,35 +409,75 @@
     }
 
     const sortedHeights = Array.from(heightsSet)
-      .filter((h) => Number.isInteger(h) && h >= 144 && h <= 1080)
+      .filter((h) => Number.isInteger(h) && h >= 144 && h <= 2160)
       .sort((a, b) => b - a);
 
     return buildFormatEntries(sortedHeights, hasHdr, activeVideoEl?.duration, sizeByHeight);
   }
 
-  function buildFormatEntries(heights, includeHdr = true, durationSec = 240, sizeByHeight = null) {
+  function qualityBadge(height) {
+    if (height >= 2160) return " 4K";
+    if (height >= 1440) return " 2K";
+    if (height >= 720) return " HD";
+    return "";
+  }
+
+  function buildFormatEntries(
+    heights,
+    includeHdr = false,
+    durationSec = 240,
+    sizeByHeight = null,
+    audioBytes = 0
+  ) {
     const validHeights = heights
-      .filter((h) => Number.isInteger(h) && h >= 144 && h <= 1080)
+      .filter((h) => Number.isInteger(h) && h >= 144 && h <= 2160)
       .sort((a, b) => b - a);
     const list = [];
     for (const h of validHeights) {
-      const hdTag = h >= 720 ? " HD" : "";
+      const badge = qualityBadge(h);
+      const hasKnownSize = Boolean(sizeByHeight && sizeByHeight.has(h));
       const baseBytes = estimateFormatSizeBytes(h, durationSec, sizeByHeight);
+      const sizeText = hasKnownSize ? ` (${formatSizeBytes(baseBytes)})` : "";
       list.push({
         height: h,
         container: "MP4",
-        label: `MP4 file, quality ${h}p${hdTag}`,
+        audioOnly: false,
+        label: `MP4, ${h}p${badge}${sizeText}`,
         fileSize: baseBytes
       });
       if (includeHdr) {
+        const hdrBytes = Math.round(baseBytes * 1.06);
+        const hdrSizeText = hasKnownSize ? ` (${formatSizeBytes(hdrBytes)})` : "";
         list.push({
           height: h,
           container: "MKV",
-          label: `MKV file, quality ${h}p${hdTag}, HDR`,
-          fileSize: Math.round(baseBytes * 1.06)
+          audioOnly: false,
+          label: `MKV, ${h}p${badge}, HDR${hdrSizeText}`,
+          fileSize: hdrBytes
         });
       }
     }
+    const dur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 240;
+    const resolvedAudioBytes =
+      Number.isFinite(audioBytes) && audioBytes > 0
+        ? audioBytes
+        : Math.round((160 * 1000 / 8) * dur);
+    const audioSizeText =
+      Number.isFinite(audioBytes) && audioBytes > 0 ? ` (${formatSizeBytes(audioBytes)})` : "";
+    list.push({
+      height: null,
+      container: "MP3",
+      audioOnly: true,
+      label: `Audio Only, MP3 (Best)${audioSizeText}`,
+      fileSize: resolvedAudioBytes
+    });
+    list.push({
+      height: null,
+      container: "M4A",
+      audioOnly: true,
+      label: `Audio Only, M4A (Best)${audioSizeText}`,
+      fileSize: resolvedAudioBytes
+    });
     return list;
   }
 
@@ -361,10 +522,33 @@
       { type: "raja-list-video-formats", url },
       (response) => {
         if (!response?.ok || !Array.isArray(response.heights)) {
+          if (prefetchedUrl === url) {
+            prefetchedUrl = null;
+          }
           return;
         }
+        if (typeof response.title === "string" && response.title.trim()) {
+          urlTitleCache.set(url, response.title.trim());
+        }
+        const sizeByHeight = new Map();
+        if (response.sizes && typeof response.sizes === "object") {
+          for (const [k, v] of Object.entries(response.sizes)) {
+            const h = Number(k);
+            const bytes = Number(v);
+            if (Number.isInteger(h) && Number.isFinite(bytes) && bytes > 0) {
+              sizeByHeight.set(h, bytes);
+            }
+          }
+        }
         const activeVideo = getActiveVideo();
-        const entries = buildFormatEntries(response.heights, true, activeVideo?.video?.duration);
+        const audioBytes = Number(response.audio_size) || 0;
+        const entries = buildFormatEntries(
+          response.heights,
+          Boolean(response.has_hdr),
+          activeVideo?.video?.duration,
+          sizeByHeight.size > 0 ? sizeByHeight : null,
+          audioBytes
+        );
         if (entries.length > 0) {
           urlFormatsCache.set(url, entries);
           if (!formatsMenu.hidden && window.location.href === url) {
@@ -376,11 +560,13 @@
   }
 
   function startDownload(url, entry, rowEl, originalTitle, originalMeta) {
-    const height = entry?.height || 1080;
+    const audioOnly = Boolean(entry?.audioOnly);
+    const height = audioOnly ? undefined : entry?.height || 1080;
     const container = entry?.container || "MP4";
-    const description = entry?.label || `MP4 file, quality ${height}p`;
-    const fileSize = entry?.fileSize || estimateFormatSizeBytes(height, 240, null);
+    const description = entry?.label || (audioOnly ? `Audio Only, ${container}` : `MP4, ${height}p`);
+    const fileSize = entry?.fileSize || estimateFormatSizeBytes(height || 720, 240, null);
     const fullTitle = getFullVideoTitle();
+    const subtitles = !audioOnly && includeSubtitles;
 
     if (rowEl) {
       rowEl.disabled = true;
@@ -397,7 +583,8 @@
         title: fullTitle,
         container,
         description,
-        fileSize
+        fileSize,
+        subtitles
       },
       (result) => {
         const sendFailed = !result?.ok;
@@ -433,11 +620,22 @@
     const downloadAll = document.createElement("button");
     downloadAll.type = "button";
     downloadAll.className = "download-all-btn";
-    downloadAll.textContent = "Download all";
+    downloadAll.textContent = "Download best";
     downloadAll.addEventListener("click", () => {
-      const topEntry = entries[0] || { height: 1080, container: "MP4", label: "MP4 file, quality 1080p HD" };
+      const topEntry = entries[0] || { height: 1080, container: "MP4", label: "MP4, 1080p HD" };
       startDownload(url, topEntry, null, "", "");
     });
+
+    const subsLabel = document.createElement("label");
+    subsLabel.className = "subs-toggle";
+    const subsCheckbox = document.createElement("input");
+    subsCheckbox.type = "checkbox";
+    subsCheckbox.checked = includeSubtitles;
+    subsCheckbox.addEventListener("change", (e) => {
+      e.stopPropagation();
+      includeSubtitles = subsCheckbox.checked;
+    });
+    subsLabel.append(subsCheckbox, document.createTextNode("Subtitles (EN/HI)"));
 
     const closePopupBtn = document.createElement("button");
     closePopupBtn.type = "button";
@@ -449,10 +647,17 @@
       formatsMenu.hidden = true;
     });
 
-    header.append(downloadAll, closePopupBtn);
+    header.append(downloadAll, subsLabel, closePopupBtn);
     formatsMenu.append(header);
 
+    let addedAudioDivider = false;
     entries.forEach((entry, index) => {
+      if (entry.audioOnly && !addedAudioDivider) {
+        addedAudioDivider = true;
+        const divider = document.createElement("div");
+        divider.className = "section-divider";
+        formatsMenu.append(divider);
+      }
       const option = document.createElement("button");
       option.type = "button";
       option.className = "quality-option";
@@ -548,7 +753,14 @@
   }
 
   const updatePosition = () => {
-    if (dismissedForUrl === window.location.href) {
+    const currentUrl = window.location.href;
+    if (currentUrl !== lastKnownUrl) {
+      lastKnownUrl = currentUrl;
+      formatsMenu.hidden = true;
+      prefetchedUrl = null;
+    }
+
+    if (dismissedForUrl === currentUrl) {
       host.style.display = "none";
       formatsMenu.hidden = true;
       return;
@@ -562,9 +774,9 @@
     }
 
     host.style.display = "block";
-    host.style.left = `${Math.max(4, activeVideo.rect.left + 12)}px`;
-    host.style.top = `${Math.max(4, activeVideo.rect.top + 12)}px`;
-    prefetchFormatsInBackground(window.location.href);
+    host.style.left = `${Math.max(4, activeVideo.rect.left + customOffset.x)}px`;
+    host.style.top = `${Math.max(4, activeVideo.rect.top + customOffset.y)}px`;
+    prefetchFormatsInBackground(currentUrl);
   };
 
   const scanVideos = () => {
@@ -580,6 +792,8 @@
 
   window.addEventListener("scroll", updatePosition, true);
   window.addEventListener("resize", updatePosition);
+  window.addEventListener("popstate", updatePosition);
+  window.addEventListener("yt-navigate-finish", scanVideos);
   new MutationObserver(scanVideos).observe(document.documentElement, {
     childList: true,
     subtree: true

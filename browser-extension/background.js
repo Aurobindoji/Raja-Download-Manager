@@ -74,7 +74,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     title: message.title,
     container: message.container,
     description: message.description,
-    fileSize: message.fileSize
+    fileSize: message.fileSize,
+    subtitles: Boolean(message.subtitles)
   });
   return true;
 });
@@ -206,7 +207,8 @@ function sendToRaja(candidate, kind, callback = () => {}, meta = {}) {
       container: meta.container,
       description: meta.description,
       file_size: meta.fileSize,
-      file_name: meta.fileName
+      file_name: meta.fileName,
+      subtitles: meta.subtitles ? true : undefined
     },
     (response) => {
       if (chrome.runtime.lastError && meta.noProtocolFallback) {

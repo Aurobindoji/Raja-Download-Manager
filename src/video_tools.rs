@@ -13,13 +13,30 @@ pub fn yt_dlp_executable() -> PathBuf {
     } else {
         "yt-dlp"
     };
+    if let Ok(current_exe) = env::current_exe()
+        && let Some(dir) = current_exe.parent()
+    {
+        let sibling = dir.join(executable);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
     if let Some(path) = find_in_path(executable) {
         return path;
     }
 
     #[cfg(windows)]
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-        let package = PathBuf::from(local_app_data)
+        let local_app_data = PathBuf::from(local_app_data);
+        let link = local_app_data
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links")
+            .join(executable);
+        if link.is_file() {
+            return link;
+        }
+        let package = local_app_data
             .join("Microsoft")
             .join("WinGet")
             .join("Packages")
@@ -53,7 +70,16 @@ pub fn aria2c_executable() -> PathBuf {
 
     #[cfg(windows)]
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-        let root = PathBuf::from(local_app_data)
+        let local_app_data = PathBuf::from(local_app_data);
+        let link = local_app_data
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links")
+            .join(executable);
+        if link.is_file() {
+            return link;
+        }
+        let root = local_app_data
             .join("Microsoft")
             .join("WinGet")
             .join("Packages")
@@ -102,11 +128,13 @@ fn find_in_path(executable: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn winget_tool_directories(local_app_data: &Path) -> Vec<PathBuf> {
-    let packages = local_app_data
-        .join("Microsoft")
-        .join("WinGet")
-        .join("Packages");
+    let winget_root = local_app_data.join("Microsoft").join("WinGet");
+    let packages = winget_root.join("Packages");
     let mut directories = Vec::new();
+    let links = winget_root.join("Links");
+    if links.is_dir() {
+        directories.push(links);
+    }
     for package in [
         "yt-dlp.yt-dlp_Microsoft.Winget.Source_8wekyb3d8bbwe",
         "DenoLand.Deno_Microsoft.Winget.Source_8wekyb3d8bbwe",
@@ -116,18 +144,27 @@ fn winget_tool_directories(local_app_data: &Path) -> Vec<PathBuf> {
             directories.push(directory);
         }
     }
-    for package in [
-        "yt-dlp.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe",
-        "Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe",
-    ] {
-        let root = packages.join(package);
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let bin = entry.path().join("bin");
-            if bin.is_dir() {
-                directories.push(bin);
+    if let Ok(package_entries) = std::fs::read_dir(&packages) {
+        for package_entry in package_entries.flatten() {
+            let name = package_entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().contains("ffmpeg") {
+                continue;
+            }
+            let root = package_entry.path();
+            if root.join("ffmpeg.exe").is_file() {
+                directories.push(root.clone());
+            }
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let bin = entry.path().join("bin");
+                if bin.is_dir() {
+                    directories.push(bin);
+                }
             }
         }
     }
@@ -198,6 +235,150 @@ fn prune_video_info(directory: &Path, older_than: Duration) {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalToolsStatus {
+    pub yt_dlp: Option<PathBuf>,
+    pub ffmpeg: Option<PathBuf>,
+    pub deno: Option<PathBuf>,
+    pub aria2c: Option<PathBuf>,
+}
+
+impl ExternalToolsStatus {
+    pub fn missing_winget_ids(&self) -> Vec<(&'static str, &'static str)> {
+        let mut missing = Vec::new();
+        if self.yt_dlp.is_none() {
+            missing.push(("yt-dlp", "yt-dlp.yt-dlp"));
+        }
+        if self.ffmpeg.is_none() {
+            missing.push(("FFmpeg", "Gyan.FFmpeg.Essentials"));
+        }
+        if self.deno.is_none() {
+            missing.push(("Deno", "DenoLand.Deno"));
+        }
+        if self.aria2c.is_none() {
+            missing.push(("aria2c", "aria2.aria2"));
+        }
+        missing
+    }
+}
+
+pub fn detect_external_tools() -> ExternalToolsStatus {
+    let yt_dlp = resolve_existing_tool(yt_dlp_executable());
+    let aria2c = resolve_existing_tool(aria2c_executable());
+    let ffmpeg = find_tool_across_dirs(if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    });
+    let deno = find_tool_across_dirs(if cfg!(windows) { "deno.exe" } else { "deno" });
+    ExternalToolsStatus {
+        yt_dlp,
+        ffmpeg,
+        deno,
+        aria2c,
+    }
+}
+
+fn resolve_existing_tool(candidate: PathBuf) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    candidate
+        .to_str()
+        .and_then(find_in_path)
+        .filter(|path| path.is_file())
+}
+
+fn find_tool_across_dirs(executable: &str) -> Option<PathBuf> {
+    if let Ok(current_exe) = env::current_exe()
+        && let Some(dir) = current_exe.parent()
+    {
+        let sibling = dir.join(executable);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(path) = find_in_path(executable) {
+        return Some(path);
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        for dir in winget_tool_directories(Path::new(&local_app_data)) {
+            let candidate = dir.join(executable);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Picks a non-colliding sibling folder `<stem>/` (or `<stem> (2)/`, ...) for
+/// auto-extracting a `.zip` archive without overwriting existing files.
+pub fn unique_extract_directory(archive_path: &Path) -> PathBuf {
+    let parent = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = archive_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("extracted");
+    let first = parent.join(stem);
+    if !first.exists() {
+        return first;
+    }
+    for index in 2..=999 {
+        let candidate = parent.join(format!("{stem} ({index})"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem}-extracted"))
+}
+
+/// Extracts a `.zip` archive into a newly created sibling folder using the
+/// system `tar` utility (ships built-in on Windows 10/11 and Unix).
+pub fn extract_zip_archive(archive_path: &Path) -> Result<PathBuf, String> {
+    if !archive_path.is_file() {
+        return Err(format!(
+            "Archive file not found: {}",
+            archive_path.display()
+        ));
+    }
+    let destination = unique_extract_directory(archive_path);
+    fs::create_dir_all(&destination)
+        .map_err(|error| format!("Could not create extract folder: {error}"))?;
+    let tar_bin = if cfg!(windows) { "tar.exe" } else { "tar" };
+    let mut command = Command::new(tar_bin);
+    command
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(&destination);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("Could not start archive extractor: {error}"))?;
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&destination);
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("Archive extraction failed ({}).", output.status)
+        } else {
+            format!("Archive extraction failed: {detail}")
+        });
+    }
+    Ok(destination)
+}
+
 #[cfg(test)]
 mod tests {
     use super::configure_video_tool_path;
@@ -239,5 +420,58 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finds_winget_links_and_ffmpeg_essentials_directories() {
+        let root =
+            std::env::temp_dir().join(format!("raja-winget-dirs-test-{}", std::process::id()));
+        let links = root.join("Microsoft").join("WinGet").join("Links");
+        let ffmpeg_bin = root
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages")
+            .join("Gyan.FFmpeg.Essentials_Microsoft.Winget.Source_8wekyb3d8bbwe")
+            .join("ffmpeg-7.1-essentials_build")
+            .join("bin");
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::create_dir_all(&ffmpeg_bin).unwrap();
+
+        let found = super::winget_tool_directories(&root);
+        assert!(found.contains(&links));
+        assert!(found.contains(&ffmpeg_bin));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unique_extract_directory_avoids_existing_folders() {
+        let root = std::env::temp_dir().join(format!("raja-extract-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("bundle.zip");
+        let first = super::unique_extract_directory(&archive);
+        assert_eq!(first, root.join("bundle"));
+        std::fs::create_dir_all(&first).unwrap();
+        let second = super::unique_extract_directory(&archive);
+        assert_eq!(second, root.join("bundle (2)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_winget_ids_lists_only_absent_tools() {
+        let status = super::ExternalToolsStatus {
+            yt_dlp: Some(std::path::PathBuf::from("yt-dlp.exe")),
+            ffmpeg: None,
+            deno: Some(std::path::PathBuf::from("deno.exe")),
+            aria2c: None,
+        };
+        let ids: Vec<&str> = status
+            .missing_winget_ids()
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        assert_eq!(ids, vec!["Gyan.FFmpeg.Essentials", "aria2.aria2"]);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -6,6 +6,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
+const MIN_VIDEO_HEIGHT: u32 = 144;
+const MAX_VIDEO_HEIGHT: u32 = 2160;
 
 fn main() {
     if let Err(error) = run() {
@@ -67,8 +69,15 @@ fn handle_request(
         .unwrap_or("download");
 
     if action == "list_formats" {
-        let heights = available_video_heights(parsed.as_str())?;
-        return Ok(serde_json::json!({ "ok": true, "heights": heights }));
+        let formats = available_video_formats(parsed.as_str())?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "heights": formats.heights,
+            "sizes": formats.sizes,
+            "audio_size": formats.audio_size,
+            "has_hdr": formats.has_hdr,
+            "title": formats.title,
+        }));
     }
     if action == "grab" {
         // All links of a page for the Link Grabber; only http(s) ones.
@@ -115,7 +124,7 @@ fn handle_request(
         .transpose()
         .map_err(|_| "Invalid video quality.".to_owned())?;
     if let Some(height) = max_height
-        && !(144..=1080).contains(&height)
+        && !(MIN_VIDEO_HEIGHT..=MAX_VIDEO_HEIGHT).contains(&height)
     {
         return Err("Unsupported video quality.".to_owned());
     }
@@ -147,6 +156,11 @@ fn handle_request(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.chars().count() <= 255);
 
+    let subtitles = value
+        .get("subtitles")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
     let request = serde_json::json!({
         "url": parsed.as_str(),
         "kind": kind,
@@ -156,6 +170,7 @@ fn handle_request(
         "description": description,
         "file_size": file_size,
         "file_name": file_name,
+        "subtitles": subtitles,
     });
     write_inbox_request(inbox, &request)?;
 
@@ -197,7 +212,15 @@ fn validate_url(url: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-fn available_video_heights(url: &str) -> Result<Vec<u32>, String> {
+struct VideoFormatSummary {
+    heights: Vec<u32>,
+    sizes: BTreeMap<String, u64>,
+    audio_size: Option<u64>,
+    has_hdr: bool,
+    title: Option<String>,
+}
+
+fn available_video_formats(url: &str) -> Result<VideoFormatSummary, String> {
     let mut command = Command::new(raja_core::video_tools::yt_dlp_executable());
     command.args([
         "--ignore-config",
@@ -227,9 +250,9 @@ fn available_video_heights(url: &str) -> Result<Vec<u32>, String> {
     }
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("yt-dlp returned invalid format information: {error}"))?;
-    let heights = parse_video_heights(&metadata);
-    if heights.is_empty() {
-        return Err("No downloadable video formats up to 1080p were found.".to_owned());
+    let summary = parse_video_formats(&metadata);
+    if summary.heights.is_empty() {
+        return Err("No downloadable video formats up to 2160p were found.".to_owned());
     }
     // Keep the full information: when the user then starts the download,
     // Raja hands it to yt-dlp instead of asking YouTube a second time.
@@ -237,26 +260,90 @@ fn available_video_heights(url: &str) -> Result<Vec<u32>, String> {
     if let Ok(directory) = raja_core::video_tools::video_info_directory() {
         let _ = raja_core::video_tools::save_video_info(&directory, url, &output.stdout);
     }
-    Ok(heights)
+    Ok(summary)
 }
 
-fn parse_video_heights(metadata: &serde_json::Value) -> Vec<u32> {
-    let heights = metadata
+fn parse_video_formats(metadata: &serde_json::Value) -> VideoFormatSummary {
+    let mut heights = BTreeSet::new();
+    let mut best_video_bytes: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut best_audio_bytes: u64 = 0;
+    let mut has_hdr = false;
+
+    for format in metadata
         .get("formats")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|format| {
-            format
-                .get("vcodec")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|codec| codec != "none")
-        })
-        .filter_map(|format| format.get("height").and_then(serde_json::Value::as_u64))
-        .filter(|height| (144..=1080).contains(height))
-        .map(|height| height as u32)
-        .collect::<BTreeSet<_>>();
-    heights.into_iter().rev().collect()
+    {
+        let vcodec = format
+            .get("vcodec")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("none");
+        let acodec = format
+            .get("acodec")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("none");
+        let size = format
+            .get("filesize")
+            .or_else(|| format.get("filesize_approx"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+
+        if vcodec == "none" {
+            if acodec != "none" && size > best_audio_bytes {
+                best_audio_bytes = size;
+            }
+            continue;
+        }
+
+        let Some(height) = format
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|h| u32::try_from(h).ok())
+            .filter(|h| (MIN_VIDEO_HEIGHT..=MAX_VIDEO_HEIGHT).contains(h))
+        else {
+            continue;
+        };
+
+        heights.insert(height);
+        if size > 0 {
+            let entry = best_video_bytes.entry(height).or_insert(0);
+            if size > *entry {
+                *entry = size;
+            }
+        }
+        if format
+            .get("dynamic_range")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|range| range.to_ascii_uppercase().contains("HDR"))
+        {
+            has_hdr = true;
+        }
+    }
+
+    let sizes = best_video_bytes
+        .into_iter()
+        .map(|(height, bytes)| (height.to_string(), bytes.saturating_add(best_audio_bytes)))
+        .collect();
+    let title = metadata
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    VideoFormatSummary {
+        heights: heights.into_iter().rev().collect(),
+        sizes,
+        audio_size: (best_audio_bytes > 0).then_some(best_audio_bytes),
+        has_hdr,
+        title,
+    }
+}
+
+#[cfg(test)]
+fn parse_video_heights(metadata: &serde_json::Value) -> Vec<u32> {
+    parse_video_formats(metadata).heights
 }
 
 fn start_raja_ui() -> io::Result<()> {
@@ -346,14 +433,27 @@ mod tests {
     #[test]
     fn parses_available_video_heights_from_extractor_metadata() {
         let metadata = serde_json::json!({
+            "title": "Sample 4K Clip",
             "formats": [
-                {"height": 720, "vcodec": "avc1"},
-                {"height": 1080, "vcodec": "vp9"},
-                {"height": 2160, "vcodec": "av1"},
-                {"height": 1080, "vcodec": "none"}
+                {"height": 720, "vcodec": "avc1", "filesize": 1000},
+                {"height": 1080, "vcodec": "vp9", "filesize": 2000},
+                {"height": 1440, "vcodec": "vp9", "filesize_approx": 4000},
+                {"height": 2160, "vcodec": "av1", "filesize": 8000, "dynamic_range": "HDR10"},
+                {"height": 4320, "vcodec": "av1", "filesize": 16000},
+                {"height": 1080, "vcodec": "none", "acodec": "opus", "filesize": 500}
             ]
         });
-        assert_eq!(super::parse_video_heights(&metadata), vec![1080, 720]);
+        assert_eq!(
+            super::parse_video_heights(&metadata),
+            vec![2160, 1440, 1080, 720]
+        );
+        let summary = super::parse_video_formats(&metadata);
+        assert!(summary.has_hdr);
+        assert_eq!(summary.title.as_deref(), Some("Sample 4K Clip"));
+        assert_eq!(summary.sizes.get("2160"), Some(&8500));
+        assert_eq!(summary.sizes.get("1440"), Some(&4500));
+        assert_eq!(summary.sizes.get("720"), Some(&1500));
+        assert_eq!(summary.audio_size, Some(500));
     }
 
     #[test]

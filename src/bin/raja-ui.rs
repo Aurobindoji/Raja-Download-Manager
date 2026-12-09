@@ -22,6 +22,42 @@ use raja_core::storage::{DownloadSummary, Storage};
 use theme::{Theme, fixed_rgb, rgb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiLanguage {
+    English,
+    Hindi,
+}
+
+impl UiLanguage {
+    fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "hi" | "hindi" => Self::Hindi,
+            _ => Self::English,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Hindi => "hi",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Hindi => "हिन्दी (Hindi)",
+        }
+    }
+
+    fn tr(self, en: &'static str, hi: &'static str) -> &'static str {
+        match self {
+            Self::English => en,
+            Self::Hindi => hi,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AddFileCategory {
     Video,
     Compressed,
@@ -148,6 +184,7 @@ struct RajaUi {
     add_remember_category_path: bool,
     add_description: String,
     add_dialog_max_height: Option<u32>,
+    add_dialog_subtitles: bool,
     add_dialog_file_size: Option<u64>,
     /// Background check of the link in the "Download File Info" box.
     add_probe: AddProbe,
@@ -188,6 +225,10 @@ struct RajaUi {
     auto_update_considered: bool,
     /// Colour theme, and when the Windows title bars were last styled.
     theme: Theme,
+    language: UiLanguage,
+    auto_extract_zip: bool,
+    auto_extracted_ids: HashSet<i64>,
+    tools_status: raja_core::video_tools::ExternalToolsStatus,
     window_chrome_at: Option<Instant>,
     children: Vec<RunningProcess>,
     queue: VecDeque<i64>,
@@ -335,18 +376,18 @@ enum DownloadCategory {
 }
 
 impl DownloadCategory {
-    fn label(self) -> &'static str {
+    fn label_in(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::All => "All Downloads",
-            Self::Compressed => "Compressed",
-            Self::Documents => "Documents",
-            Self::Music => "Music",
-            Self::Programs => "Programs",
-            Self::Video => "Video",
-            Self::Unfinished => "Unfinished",
-            Self::Finished => "Finished",
-            Self::GrabberProjects => "Grabber projects",
-            Self::Queues => "Queues",
+            Self::All => lang.tr("All Downloads", "सभी डाउनलोड"),
+            Self::Compressed => lang.tr("Compressed", "संपीड़ित"),
+            Self::Documents => lang.tr("Documents", "दस्तावेज़"),
+            Self::Music => lang.tr("Music", "संगीत"),
+            Self::Programs => lang.tr("Programs", "प्रोग्राम"),
+            Self::Video => lang.tr("Video", "वीडियो"),
+            Self::Unfinished => lang.tr("Unfinished", "अधूरे"),
+            Self::Finished => lang.tr("Finished", "पूर्ण"),
+            Self::GrabberProjects => lang.tr("Grabber projects", "ग्रैबर प्रोजेक्ट्स"),
+            Self::Queues => lang.tr("Queues", "क्यू (Queues)"),
         }
     }
 
@@ -424,6 +465,20 @@ impl RajaUi {
             .setting("theme")?
             .map_or(Theme::Dark, |key| Theme::from_key(&key));
         theme::set_current(saved_theme);
+        let saved_language = init_storage
+            .setting("language")?
+            .map_or(UiLanguage::English, |key| UiLanguage::from_key(&key));
+        let auto_extract_zip = init_storage.setting("auto_extract_zip")?.is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
+        let already_complete_ids: HashSet<i64> = init_storage
+            .list_downloads()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.status == "complete")
+            .map(|d| d.id)
+            .collect();
+        let tools_status = raja_core::video_tools::detect_external_tools();
         let saved_max_conn = init_storage
             .setting("max_connections")?
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -477,6 +532,7 @@ impl RajaUi {
             add_remember_category_path: false,
             add_description: String::new(),
             add_dialog_max_height: None,
+            add_dialog_subtitles: false,
             add_dialog_file_size: None,
             add_probe: AddProbe::default(),
             add_error: None,
@@ -501,6 +557,10 @@ impl RajaUi {
             update_rx: None,
             auto_update_considered: false,
             theme: saved_theme,
+            language: saved_language,
+            auto_extract_zip,
+            auto_extracted_ids: already_complete_ids,
+            tools_status,
             window_chrome_at: None,
             children: Vec::new(),
             queue: VecDeque::new(),
@@ -645,6 +705,36 @@ impl RajaUi {
                     self.active_progress_download_id = Some(found.id);
                     self.selected_download = Some(found.id);
                     self.pending_progress_url = None;
+                }
+                if self.auto_extract_zip {
+                    for download in &downloads {
+                        if download.status == "complete"
+                            && !self.auto_extracted_ids.contains(&download.id)
+                            && download
+                                .output_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                            && download.output_path.is_file()
+                        {
+                            self.auto_extracted_ids.insert(download.id);
+                            let archive = download.output_path.clone();
+                            let name = download.file_name.clone();
+                            let tx = self.output_tx.clone();
+                            std::thread::spawn(move || {
+                                let msg =
+                                    match raja_core::video_tools::extract_zip_archive(&archive) {
+                                        Ok(dest) => {
+                                            format!("Extracted {name} to {}", dest.display())
+                                        }
+                                        Err(error) => {
+                                            format!("Could not extract {name}: {error}")
+                                        }
+                                    };
+                                let _ = tx.send(msg);
+                            });
+                        }
+                    }
                 }
                 self.downloads = downloads;
                 self.last_refresh = now;
@@ -795,6 +885,16 @@ impl RajaUi {
         output: &str,
         max_height: Option<u32>,
     ) {
+        self.start_video_extraction_with_options(url, output, max_height, false);
+    }
+
+    fn start_video_extraction_with_options(
+        &mut self,
+        url: &str,
+        output: &str,
+        max_height: Option<u32>,
+        embed_subtitles: bool,
+    ) {
         let valid_url = match validate_external_url(url) {
             Ok(url) => url,
             Err(error) => {
@@ -803,9 +903,11 @@ impl RajaUi {
             }
         };
         let output = PathBuf::from(output.trim());
-        let validation = max_height.map_or_else(
-            || video_extraction_arguments(&valid_url, &output),
-            |height| video_extraction_arguments_for_height(&valid_url, &output, Some(height)),
+        let validation = video_extraction_arguments_with_options(
+            &valid_url,
+            &output,
+            max_height,
+            embed_subtitles,
         );
         if let Err(error) = validation {
             self.status = error;
@@ -840,7 +942,14 @@ impl RajaUi {
         self.selected_download = Some(download_id);
         self.active_progress_download_id = Some(download_id);
         self.show_active_progress_dialog = true;
-        self.start_video_job_with_max_height(download_id, &valid_url, &output, None, max_height);
+        self.start_video_job_with_options(
+            download_id,
+            &valid_url,
+            &output,
+            None,
+            max_height,
+            embed_subtitles,
+        );
     }
 
     fn start_video_job(
@@ -850,16 +959,17 @@ impl RajaUi {
         output: &std::path::Path,
         queue_download: Option<i64>,
     ) -> bool {
-        self.start_video_job_with_max_height(download_id, url, output, queue_download, None)
+        self.start_video_job_with_options(download_id, url, output, queue_download, None, false)
     }
 
-    fn start_video_job_with_max_height(
+    fn start_video_job_with_options(
         &mut self,
         download_id: i64,
         url: &str,
         output: &std::path::Path,
         queue_download: Option<i64>,
         max_height: Option<u32>,
+        embed_subtitles: bool,
     ) -> bool {
         if self
             .children
@@ -877,13 +987,10 @@ impl RajaUi {
                 raja_core::video_tools::VIDEO_INFO_MAX_AGE,
             )
         });
-        let arguments = match max_height
-            .map_or_else(
-                || video_job_arguments(download_id, url, output),
-                |height| video_job_arguments_for_height(download_id, url, output, Some(height)),
-            )
-            .map(|arguments| use_saved_video_info(arguments, saved_info.as_deref()))
-        {
+        let arguments =
+            video_job_arguments_with_options(download_id, url, output, max_height, embed_subtitles)
+                .map(|arguments| use_saved_video_info(arguments, saved_info.as_deref()));
+        let arguments = match arguments {
             Ok(arguments) => arguments,
             Err(error) => {
                 self.status = error.clone();
@@ -1057,6 +1164,66 @@ impl RajaUi {
         {
             self.status = format!("Could not save the theme: {error}");
         }
+    }
+
+    fn set_language(&mut self, language: UiLanguage) {
+        self.language = language;
+        if let Err(error) = Storage::open(&self.database)
+            .and_then(|mut storage| storage.set_setting("language", language.key()))
+        {
+            self.status = format!("Could not save language setting: {error}");
+        }
+    }
+
+    fn install_missing_external_tools(&mut self) {
+        self.tools_status = raja_core::video_tools::detect_external_tools();
+        let missing = self.tools_status.missing_winget_ids();
+        if missing.is_empty() {
+            self.status = self
+                .language
+                .tr(
+                    "All external tools (yt-dlp, FFmpeg, Deno, aria2c) are already installed.",
+                    "सभी बाहरी टूल्स (yt-dlp, FFmpeg, Deno, aria2c) पहले से इंस्टॉल हैं।",
+                )
+                .to_owned();
+            return;
+        }
+        let names: Vec<&str> = missing.iter().map(|(name, _)| *name).collect();
+        self.status = format!("Installing {} via WinGet...", names.join(", "));
+        let tx = self.output_tx.clone();
+        std::thread::spawn(move || {
+            for (name, id) in missing {
+                let mut cmd = Command::new("winget");
+                cmd.args([
+                    "install",
+                    "--id",
+                    id,
+                    "-e",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                    "--disable-interactivity",
+                ]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                match cmd.output() {
+                    Ok(out) if out.status.success() => {
+                        let _ = tx.send(format!("Installed {name} via WinGet."));
+                    }
+                    Ok(out) => {
+                        let _ = tx.send(format!(
+                            "WinGet install for {name} exited with {}.",
+                            out.status
+                        ));
+                    }
+                    Err(error) => {
+                        let _ = tx.send(format!("Could not run WinGet for {name}: {error}"));
+                    }
+                }
+            }
+        });
     }
 
     /// Starts a background check for a newer release. A manual check always
@@ -1798,7 +1965,7 @@ impl RajaUi {
                 Some(value) => match value
                     .as_u64()
                     .and_then(|height| u32::try_from(height).ok())
-                    .filter(|height| (144..=1080).contains(height))
+                    .filter(|height| (144..=2160).contains(height))
                 {
                     Some(height) => Some(height),
                     None => {
@@ -1890,8 +2057,14 @@ impl RajaUi {
             let is_video = kind == "video";
             let ext = container
                 .map(|c| c.to_ascii_lowercase())
-                .filter(|c| matches!(c.as_str(), "mp4" | "mkv" | "webm"))
+                .filter(|c| matches!(c.as_str(), "mp4" | "mkv" | "webm" | "mp3" | "m4a"))
                 .unwrap_or_else(|| "mp4".to_owned());
+            let is_audio_extract = matches!(ext.as_str(), "mp3" | "m4a");
+            let subtitles = request
+                .get("subtitles")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                && !is_audio_extract;
             let browser_file_name = request
                 .get("file_name")
                 .and_then(serde_json::Value::as_str)
@@ -1906,7 +2079,11 @@ impl RajaUi {
                 browser_suggested_filename(&url, is_video)
             };
             let cat = if is_video {
-                AddFileCategory::Video
+                if is_audio_extract {
+                    AddFileCategory::Music
+                } else {
+                    AddFileCategory::Video
+                }
             } else {
                 AddFileCategory::from_filename(&file_name)
             };
@@ -1922,6 +2099,7 @@ impl RajaUi {
             self.output = output_path.to_string_lossy().into_owned();
             self.output_suggested = false;
             self.add_dialog_max_height = max_height;
+            self.add_dialog_subtitles = subtitles;
             self.add_description = description.unwrap_or_default().to_owned();
             self.add_dialog_file_size = file_size;
             self.show_add_dialog = true;
@@ -3068,192 +3246,277 @@ fn draw_menu_bar(app: &mut RajaUi, ui: &mut egui::Ui) {
             ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
             ui.horizontal(|ui| {
-                ui.menu_button(menu_title("T", "asks"), |ui| {
-                    if ui.button("Add new download...").clicked() {
-                        app.show_add_dialog = true;
-                        ui.close();
-                    }
-                    if ui.button("Add Torrent / Magnet...").clicked() {
-                        app.open_torrent_dialog(true);
-                        ui.close();
-                    }
-                    if ui.button("Link Grabber...").clicked() {
-                        app.link_grabber.open = true;
-                        ui.close();
-                    }
-                    if ui.button("Start Queue").clicked() {
-                        app.start_queue();
-                        ui.close();
-                    }
-                    if ui.button("Stop Queue").clicked() {
-                        app.stop_queue();
-                        ui.close();
-                    }
-                    if ui.button("Stop All").clicked() {
-                        app.pause_all();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Exit").clicked() {
-                        #[cfg(windows)]
-                        {
-                            app.exit_requested = true;
-                        }
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-                ui.menu_button(menu_title("F", "ile"), |ui| {
-                    if ui.button("Add URL...").clicked() {
-                        app.show_add_dialog = true;
-                        ui.close();
-                    }
-                    if ui.button("Add Torrent / Magnet...").clicked() {
-                        app.open_torrent_dialog(true);
-                        ui.close();
-                    }
-                    let can_open_folder = app
-                        .downloads
-                        .iter()
-                        .find(|download| Some(download.id) == app.selected_download)
-                        .is_some_and(|download| {
-                            download.status == "complete" && download.output_path.is_file()
-                        });
-                    if ui
-                        .add_enabled(can_open_folder, egui::Button::new("Open folder"))
-                        .clicked()
-                    {
-                        app.open_selected_folder();
-                        ui.close();
-                    }
-                    if ui.button("Hide to system tray").clicked() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        ui.close();
-                    }
-                });
-                ui.menu_button(menu_title("D", "ownloads"), |ui| {
-                    let selected = app
-                        .downloads
-                        .iter()
-                        .find(|download| Some(download.id) == app.selected_download);
-                    let can_retry = selected.is_some_and(|download| {
-                        matches!(download.status.as_str(), "failed" | "paused" | "queued")
-                    });
-                    let can_pause = selected.is_some_and(|download| download.status == "active");
-                    let can_forget = selected.is_some_and(|download| download.status == "complete");
-                    let has_completed = app.downloads.iter().any(|d| d.status == "complete");
-                    if ui
-                        .add_enabled(can_retry, egui::Button::new("Resume"))
-                        .clicked()
-                        && let Some(id) = app.selected_download
-                    {
-                        app.resume_download(id);
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(can_pause, egui::Button::new("Stop"))
-                        .clicked()
-                        && let Some(id) = app.selected_download
-                    {
-                        app.pause_download(id);
-                        ui.close();
-                    }
-                    if ui.button("Stop All").clicked() {
-                        app.pause_all();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(can_forget, egui::Button::new("Delete"))
-                        .clicked()
-                    {
-                        if let Some(id) = app.selected_download {
-                            app.request_remove_download(id);
-                        }
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(has_completed, egui::Button::new("Delete All Completed"))
-                        .clicked()
-                    {
-                        app.show_delete_completed_dialog = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Scheduler...").clicked() {
-                        app.show_scheduler_dialog = true;
-                        ui.close();
-                    }
-                    if ui.button("Start Queue").clicked() {
-                        app.start_queue();
-                        ui.close();
-                    }
-                    if ui.button("Stop Queue").clicked() {
-                        app.stop_queue();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Options...").clicked() {
-                        app.show_options_dialog = true;
-                        ui.close();
-                    }
-                    if ui.button("Refresh").clicked() {
-                        app.refresh_downloads();
-                        ui.close();
-                    }
-                });
-                ui.menu_button(menu_title("V", "iew"), |ui| {
-                    ui.label("Theme");
-                    for choice in Theme::ALL {
-                        if ui.radio(app.theme == choice, choice.label()).clicked() {
-                            app.set_theme(choice);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui
-                        .checkbox(&mut app.show_categories_panel, "Categories")
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                    ui.separator();
-                    for category in [
-                        DownloadCategory::All,
-                        DownloadCategory::Compressed,
-                        DownloadCategory::Documents,
-                        DownloadCategory::Music,
-                        DownloadCategory::Programs,
-                        DownloadCategory::Video,
-                        DownloadCategory::Unfinished,
-                        DownloadCategory::Finished,
-                        DownloadCategory::GrabberProjects,
-                        DownloadCategory::Queues,
-                    ] {
+                let lang = app.language;
+                ui.menu_button(
+                    if lang == UiLanguage::Hindi {
+                        egui::WidgetText::from("कार्य")
+                    } else {
+                        menu_title("T", "asks")
+                    },
+                    |ui| {
                         if ui
-                            .selectable_label(app.category == category, category.label())
+                            .button(lang.tr("Add new download...", "नया डाउनलोड जोड़ें..."))
                             .clicked()
                         {
-                            app.category = category;
+                            app.show_add_dialog = true;
                             ui.close();
                         }
-                    }
-                });
-                ui.menu_button(menu_title("H", "elp"), |ui| {
-                    ui.label("RAJA Download Manager");
-                    ui.label("Rapid Adaptive Job Accelerator");
-                    ui.separator();
-                    if ui.button("Check for updates...").clicked() {
-                        app.start_update_check(true);
-                        ui.close();
-                    }
-                    ui.label(format!("Version {}", update::current_version()));
-                    ui.label("Free and open-source software (GPL-3.0-only).");
-                    ui.separator();
-                    if ui.button("Tell a Friend...").clicked() {
-                        app.show_tell_friend_dialog = true;
-                        ui.close();
-                    }
-                });
+                        if ui
+                            .button(lang.tr("Add Torrent / Magnet...", "टोरेंट / मैग्नेट जोड़ें..."))
+                            .clicked()
+                        {
+                            app.open_torrent_dialog(true);
+                            ui.close();
+                        }
+                        if ui
+                            .button(lang.tr("Link Grabber...", "लिंक ग्रैबर..."))
+                            .clicked()
+                        {
+                            app.link_grabber.open = true;
+                            ui.close();
+                        }
+                        if ui.button(lang.tr("Start Queue", "क्यू शुरू करें")).clicked()
+                        {
+                            app.start_queue();
+                            ui.close();
+                        }
+                        if ui.button(lang.tr("Stop Queue", "क्यू रोकें")).clicked()
+                        {
+                            app.stop_queue();
+                            ui.close();
+                        }
+                        if ui.button(lang.tr("Stop All", "सभी रोकें")).clicked() {
+                            app.pause_all();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(lang.tr("Exit", "बाहर निकलें")).clicked() {
+                            #[cfg(windows)]
+                            {
+                                app.exit_requested = true;
+                            }
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    },
+                );
+                ui.menu_button(
+                    if lang == UiLanguage::Hindi {
+                        egui::WidgetText::from("फ़ाइल")
+                    } else {
+                        menu_title("F", "ile")
+                    },
+                    |ui| {
+                        if ui.button(lang.tr("Add URL...", "लिंक जोड़ें...")).clicked()
+                        {
+                            app.show_add_dialog = true;
+                            ui.close();
+                        }
+                        if ui
+                            .button(lang.tr("Add Torrent / Magnet...", "टोरेंट / मैग्नेट जोड़ें..."))
+                            .clicked()
+                        {
+                            app.open_torrent_dialog(true);
+                            ui.close();
+                        }
+                        let can_open_folder = app
+                            .downloads
+                            .iter()
+                            .find(|download| Some(download.id) == app.selected_download)
+                            .is_some_and(|download| {
+                                download.status == "complete" && download.output_path.is_file()
+                            });
+                        if ui
+                            .add_enabled(
+                                can_open_folder,
+                                egui::Button::new(lang.tr("Open folder", "फ़ोल्डर खोलें")),
+                            )
+                            .clicked()
+                        {
+                            app.open_selected_folder();
+                            ui.close();
+                        }
+                        if ui
+                            .button(lang.tr("Hide to system tray", "सिस्टम ट्रे में छिपाएं"))
+                            .clicked()
+                        {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            ui.close();
+                        }
+                    },
+                );
+                ui.menu_button(
+                    if lang == UiLanguage::Hindi {
+                        egui::WidgetText::from("डाउनलोड")
+                    } else {
+                        menu_title("D", "ownloads")
+                    },
+                    |ui| {
+                        let selected = app
+                            .downloads
+                            .iter()
+                            .find(|download| Some(download.id) == app.selected_download);
+                        let can_retry = selected.is_some_and(|download| {
+                            matches!(download.status.as_str(), "failed" | "paused" | "queued")
+                        });
+                        let can_pause =
+                            selected.is_some_and(|download| download.status == "active");
+                        let can_forget =
+                            selected.is_some_and(|download| download.status == "complete");
+                        let has_completed = app.downloads.iter().any(|d| d.status == "complete");
+                        if ui
+                            .add_enabled(can_retry, egui::Button::new(lang.tr("Resume", "शुरू करें")))
+                            .clicked()
+                            && let Some(id) = app.selected_download
+                        {
+                            app.resume_download(id);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(can_pause, egui::Button::new(lang.tr("Stop", "रोकें")))
+                            .clicked()
+                            && let Some(id) = app.selected_download
+                        {
+                            app.pause_download(id);
+                            ui.close();
+                        }
+                        if ui.button(lang.tr("Stop All", "सभी रोकें")).clicked() {
+                            app.pause_all();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(can_forget, egui::Button::new(lang.tr("Delete", "हटाएं")))
+                            .clicked()
+                        {
+                            if let Some(id) = app.selected_download {
+                                app.request_remove_download(id);
+                            }
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_completed,
+                                egui::Button::new(lang.tr("Delete All Completed", "सभी पूर्ण हटाएं")),
+                            )
+                            .clicked()
+                        {
+                            app.show_delete_completed_dialog = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(lang.tr("Scheduler...", "शेड्यूलर...")).clicked()
+                        {
+                            app.show_scheduler_dialog = true;
+                            ui.close();
+                        }
+                        if ui.button(lang.tr("Start Queue", "क्यू शुरू करें")).clicked()
+                        {
+                            app.start_queue();
+                            ui.close();
+                        }
+                        if ui.button(lang.tr("Stop Queue", "क्यू रोकें")).clicked()
+                        {
+                            app.stop_queue();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(lang.tr("Options...", "सेटिंग्स...")).clicked()
+                        {
+                            app.tools_status = raja_core::video_tools::detect_external_tools();
+                            app.show_options_dialog = true;
+                            ui.close();
+                        }
+                        if ui.button(lang.tr("Refresh", "रिफ्रेश करें")).clicked()
+                        {
+                            app.refresh_downloads();
+                            ui.close();
+                        }
+                    },
+                );
+                ui.menu_button(
+                    if lang == UiLanguage::Hindi {
+                        egui::WidgetText::from("दृश्य")
+                    } else {
+                        menu_title("V", "iew")
+                    },
+                    |ui| {
+                        ui.label(lang.tr("Theme", "थीम"));
+                        for choice in Theme::ALL {
+                            if ui.radio(app.theme == choice, choice.label()).clicked() {
+                                app.set_theme(choice);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.label(lang.tr("Language / भाषा", "भाषा / Language"));
+                        for choice in [UiLanguage::English, UiLanguage::Hindi] {
+                            if ui.radio(app.language == choice, choice.label()).clicked() {
+                                app.set_language(choice);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .checkbox(
+                                &mut app.show_categories_panel,
+                                lang.tr("Categories", "श्रेणियाँ"),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        ui.separator();
+                        for category in [
+                            DownloadCategory::All,
+                            DownloadCategory::Compressed,
+                            DownloadCategory::Documents,
+                            DownloadCategory::Music,
+                            DownloadCategory::Programs,
+                            DownloadCategory::Video,
+                            DownloadCategory::Unfinished,
+                            DownloadCategory::Finished,
+                            DownloadCategory::GrabberProjects,
+                            DownloadCategory::Queues,
+                        ] {
+                            if ui
+                                .selectable_label(app.category == category, category.label_in(lang))
+                                .clicked()
+                            {
+                                app.category = category;
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+                ui.menu_button(
+                    if lang == UiLanguage::Hindi {
+                        egui::WidgetText::from("सहायता")
+                    } else {
+                        menu_title("H", "elp")
+                    },
+                    |ui| {
+                        ui.label("RAJA Download Manager");
+                        ui.label("Rapid Adaptive Job Accelerator");
+                        ui.separator();
+                        if ui
+                            .button(lang.tr("Check for updates...", "अपडेट जांचें..."))
+                            .clicked()
+                        {
+                            app.start_update_check(true);
+                            ui.close();
+                        }
+                        ui.label(format!("Version {}", update::current_version()));
+                        ui.label("Free and open-source software (GPL-3.0-only).");
+                        ui.separator();
+                        if ui
+                            .button(lang.tr("Tell a Friend...", "मित्र को बताएं..."))
+                            .clicked()
+                        {
+                            app.show_tell_friend_dialog = true;
+                            ui.close();
+                        }
+                    },
+                );
             });
         });
     let rect = frame_resp.response.rect;
@@ -3351,35 +3614,66 @@ fn draw_toolbar(app: &mut RajaUi, ui: &mut egui::Ui) {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
             ui.horizontal(|ui| {
-                if draw_toolbar_button(ui, ToolbarIcon::AddUrl, "Add URL", true, false)
-                    .on_hover_text("Add a new download URL")
-                    .clicked()
+                let lang = app.language;
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::AddUrl,
+                    lang.tr("Add URL", "लिंक जोड़ें"),
+                    true,
+                    false,
+                )
+                .on_hover_text("Add a new download URL")
+                .clicked()
                 {
                     app.show_add_dialog = true;
                 }
-                if draw_toolbar_button(ui, ToolbarIcon::Resume, "Resume", can_retry, false)
-                    .on_hover_text("Resume selected unfinished download")
-                    .clicked()
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::Resume,
+                    lang.tr("Resume", "शुरू"),
+                    can_retry,
+                    false,
+                )
+                .on_hover_text("Resume selected unfinished download")
+                .clicked()
                     && let Some(id) = app.selected_download
                 {
                     app.resume_download(id);
                 }
-                if draw_toolbar_button(ui, ToolbarIcon::Stop, "Stop", can_pause, false)
-                    .on_hover_text("Stop selected active download")
-                    .clicked()
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::Stop,
+                    lang.tr("Stop", "रोकें"),
+                    can_pause,
+                    false,
+                )
+                .on_hover_text("Stop selected active download")
+                .clicked()
                     && let Some(id) = app.selected_download
                 {
                     app.pause_download(id);
                 }
-                if draw_toolbar_button(ui, ToolbarIcon::StopAll, "Stop All", can_pause_all, false)
-                    .on_hover_text("Stop all active downloads")
-                    .clicked()
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::StopAll,
+                    lang.tr("Stop All", "सभी रोकें"),
+                    can_pause_all,
+                    false,
+                )
+                .on_hover_text("Stop all active downloads")
+                .clicked()
                 {
                     app.pause_all();
                 }
-                if draw_toolbar_button(ui, ToolbarIcon::Delete, "Delete", can_forget, false)
-                    .on_hover_text("Remove selected download")
-                    .clicked()
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::Delete,
+                    lang.tr("Delete", "हटाएं"),
+                    can_forget,
+                    false,
+                )
+                .on_hover_text("Remove selected download")
+                .clicked()
                     && let Some(id) = app.selected_download
                 {
                     app.request_remove_download(id);
@@ -3387,7 +3681,7 @@ fn draw_toolbar(app: &mut RajaUi, ui: &mut egui::Ui) {
                 if draw_toolbar_button(
                     ui,
                     ToolbarIcon::DeleteCompleted,
-                    "Delete C...",
+                    lang.tr("Delete C...", "पूर्ण हटाएं"),
                     has_completed,
                     false,
                 )
@@ -3396,10 +3690,17 @@ fn draw_toolbar(app: &mut RajaUi, ui: &mut egui::Ui) {
                 {
                     app.show_delete_completed_dialog = true;
                 }
-                if draw_toolbar_button(ui, ToolbarIcon::Options, "Options", true, false)
-                    .on_hover_text("Configure default download directory and options")
-                    .clicked()
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::Options,
+                    lang.tr("Options", "सेटिंग्स"),
+                    true,
+                    false,
+                )
+                .on_hover_text("Configure default download directory and options")
+                .clicked()
                 {
+                    app.tools_status = raja_core::video_tools::detect_external_tools();
                     app.show_options_dialog = true;
                 }
                 let scheduler_tooltip = app.scheduled_queue_at.map_or_else(
@@ -3414,16 +3715,22 @@ fn draw_toolbar(app: &mut RajaUi, ui: &mut egui::Ui) {
                         )
                     },
                 );
-                if draw_toolbar_button(ui, ToolbarIcon::Scheduler, "Scheduler", true, false)
-                    .on_hover_text(scheduler_tooltip)
-                    .clicked()
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::Scheduler,
+                    lang.tr("Scheduler", "शेड्यूल"),
+                    true,
+                    false,
+                )
+                .on_hover_text(scheduler_tooltip)
+                .clicked()
                 {
                     app.show_scheduler_dialog = true;
                 }
                 if draw_toolbar_button(
                     ui,
                     ToolbarIcon::StartQueue,
-                    "Start Qu...",
+                    lang.tr("Start Qu...", "क्यू शुरू"),
                     !app.queue_running && can_start_queue,
                     true,
                 )
@@ -3435,7 +3742,7 @@ fn draw_toolbar(app: &mut RajaUi, ui: &mut egui::Ui) {
                 if draw_toolbar_button(
                     ui,
                     ToolbarIcon::StopQueue,
-                    "Stop Qu...",
+                    lang.tr("Stop Qu...", "क्यू रोकें"),
                     app.queue_running,
                     true,
                 )
@@ -3444,15 +3751,27 @@ fn draw_toolbar(app: &mut RajaUi, ui: &mut egui::Ui) {
                 {
                     app.stop_queue();
                 }
-                if draw_toolbar_button(ui, ToolbarIcon::TellFriend, "Tell a Frie...", true, false)
-                    .on_hover_text("About RAJA / Share with a friend")
-                    .clicked()
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::TellFriend,
+                    lang.tr("Tell a Frie...", "शेयर करें"),
+                    true,
+                    false,
+                )
+                .on_hover_text("About RAJA / Share with a friend")
+                .clicked()
                 {
                     app.show_tell_friend_dialog = true;
                 }
-                if draw_toolbar_button(ui, ToolbarIcon::Torrent, "Torrent", true, false)
-                    .on_hover_text("Download via BitTorrent (.torrent file or Magnet link)")
-                    .clicked()
+                if draw_toolbar_button(
+                    ui,
+                    ToolbarIcon::Torrent,
+                    lang.tr("Torrent", "टोरेंट"),
+                    true,
+                    false,
+                )
+                .on_hover_text("Download via BitTorrent (.torrent file or Magnet link)")
+                .clicked()
                 {
                     app.open_torrent_dialog(true);
                 }
@@ -4051,10 +4370,12 @@ fn draw_categories(app: &mut RajaUi, ui: &mut egui::Ui) {
     );
 
     child_ui.add_space(2.0);
+    let lang = app.language;
     draw_category_tree_row(
         &mut child_ui,
         &mut app.category,
         DownloadCategory::All,
+        lang,
         0,
         Some(&mut app.all_categories_expanded),
         false,
@@ -4072,6 +4393,7 @@ fn draw_categories(app: &mut RajaUi, ui: &mut egui::Ui) {
                 &mut child_ui,
                 &mut app.category,
                 *sub,
+                lang,
                 1,
                 None,
                 idx + 1 == sub_items.len(),
@@ -4089,6 +4411,7 @@ fn draw_categories(app: &mut RajaUi, ui: &mut egui::Ui) {
             &mut child_ui,
             &mut app.category,
             root_cat,
+            lang,
             0,
             Some(&mut collapsed),
             false,
@@ -4102,6 +4425,7 @@ fn draw_category_tree_row(
     ui: &mut egui::Ui,
     selected: &mut DownloadCategory,
     category: DownloadCategory,
+    lang: UiLanguage,
     depth: usize,
     expanded: Option<&mut bool>,
     is_last_child: bool,
@@ -4191,7 +4515,7 @@ fn draw_category_tree_row(
     painter.text(
         egui::pos2(text_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        category.label(),
+        category.label_in(lang),
         egui::FontId::proportional(12.0),
         rgb(230, 230, 230),
     );
@@ -4890,8 +5214,8 @@ fn draw_download_table(app: &mut RajaUi, ui: &mut egui::Ui) {
 
     // Interactive column joint drag handles across header and table rows
     let mut joint_x = header_rect.left();
-    for col_idx in 0..headers.len() {
-        joint_x += app.column_widths[col_idx];
+    for (col_idx, col_width) in app.column_widths.iter_mut().enumerate().take(headers.len()) {
+        joint_x += *col_width;
         if joint_x > inner.right() + 6.0 {
             break;
         }
@@ -4921,12 +5245,11 @@ fn draw_download_table(app: &mut RajaUi, ui: &mut egui::Ui) {
                     1 => 22.0,
                     _ => 46.0,
                 };
-                app.column_widths[col_idx] =
-                    (app.column_widths[col_idx] + delta).clamp(min_w, 1400.0);
+                *col_width = (*col_width + delta).clamp(min_w, 1400.0);
             }
         }
         if joint_resp.double_clicked() {
-            app.column_widths[col_idx] = match col_idx {
+            *col_width = match col_idx {
                 0 => 320.0,
                 1 => 28.0,
                 2 => 88.0,
@@ -5582,7 +5905,8 @@ fn draw_add_download_dialog(app: &mut RajaUi, context: &egui::Context) -> Option
         if app.video_page_download || is_likely_video_page_url(&trimmed_url) {
             let output = app.output.trim().to_owned();
             let max_h = app.add_dialog_max_height;
-            app.start_video_extraction_with_max_height(&trimmed_url, &output, max_h);
+            let subs = app.add_dialog_subtitles;
+            app.start_video_extraction_with_options(&trimmed_url, &output, max_h, subs);
             app.show_add_dialog = false;
             return window_rect;
         }
@@ -7518,25 +7842,28 @@ fn draw_options_dialog(app: &mut RajaUi, context: &egui::Context) {
     let mut open = true;
     let mut select_directory = false;
     let mut save = false;
-    egui::Window::new("Raja Options")
+    let mut refresh_tools = false;
+    let mut install_missing_tools = false;
+    let lang = app.language;
+    egui::Window::new(lang.tr("Raja Options", "RAJA सेटिंग्स"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(440.0)
+        .default_width(470.0)
         .show(context, |ui| {
-            ui.label("Default download directory:");
+            ui.label(lang.tr("Default download directory:", "डिफ़ॉल्ट डाउनलोड फ़ोल्डर:"));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.default_download_directory)
                         .desired_width(ui.available_width() - 80.0),
                 );
-                select_directory = ui.button("Browse...").clicked();
+                select_directory = ui.button(lang.tr("Browse...", "चुनें...")).clicked();
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label("Default max. conn. number (कनेक्शन संख्या):");
+                ui.label(lang.tr("Default max. conn. number:", "अधिकतम कनेक्शन संख्या:"));
                 egui::ComboBox::from_id_salt("options-max-connections")
-                    .width(90.0)
+                    .width(110.0)
                     .selected_text(format!("{} connections", app.max_connections))
                     .show_ui(ui, |ui| {
                         for count in [1u32, 2, 4, 8, 16, 32] {
@@ -7548,16 +7875,83 @@ fn draw_options_dialog(app: &mut RajaUi, context: &egui::Context) {
                         }
                     });
             });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(lang.tr("Language / भाषा:", "भाषा / Language:"));
+                egui::ComboBox::from_id_salt("options-language")
+                    .width(150.0)
+                    .selected_text(app.language.label())
+                    .show_ui(ui, |ui| {
+                        for choice in [UiLanguage::English, UiLanguage::Hindi] {
+                            ui.selectable_value(&mut app.language, choice, choice.label());
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut app.auto_extract_zip,
+                lang.tr(
+                    "Auto-extract .zip archives after download completes",
+                    "डाउनलोड पूरा होने पर .zip फ़ाइल अपने-आप एक्सट्रैक्ट करें",
+                ),
+            );
+            ui.separator();
+            ui.label(
+                egui::RichText::new(lang.tr(
+                    "External Tools (YouTube & Torrents)",
+                    "बाहरी टूल्स (YouTube और टोरेंट)",
+                ))
+                .strong(),
+            );
+            let tool_rows = [
+                ("yt-dlp", app.tools_status.yt_dlp.is_some()),
+                ("FFmpeg", app.tools_status.ffmpeg.is_some()),
+                ("Deno", app.tools_status.deno.is_some()),
+                ("aria2c", app.tools_status.aria2c.is_some()),
+            ];
+            ui.horizontal_wrapped(|ui| {
+                for (name, present) in tool_rows {
+                    let (badge, color) = if present {
+                        (format!("{name}: OK"), fixed_rgb(90, 210, 120))
+                    } else {
+                        (format!("{name}: Missing"), fixed_rgb(240, 175, 70))
+                    };
+                    ui.label(egui::RichText::new(badge).color(color));
+                    ui.add_space(8.0);
+                }
+            });
+            ui.horizontal(|ui| {
+                refresh_tools = ui.button(lang.tr("Refresh", "रिफ्रेश")).clicked();
+                let has_missing = !app.tools_status.missing_winget_ids().is_empty();
+                if ui
+                    .add_enabled(
+                        has_missing,
+                        egui::Button::new(lang.tr(
+                            "Install Missing Tools (WinGet)",
+                            "अनुपलब्ध टूल्स इंस्टॉल करें (WinGet)",
+                        )),
+                    )
+                    .clicked()
+                {
+                    install_missing_tools = true;
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
-                save = ui.button("Save").clicked();
-                if ui.button("Cancel").clicked() {
+                save = ui.button(lang.tr("Save", "सेव करें")).clicked();
+                if ui.button(lang.tr("Cancel", "रद्द करें")).clicked() {
                     app.show_options_dialog = false;
                 }
             });
         });
     if !open {
         app.show_options_dialog = false;
+    }
+    if refresh_tools {
+        app.tools_status = raja_core::video_tools::detect_external_tools();
+    }
+    if install_missing_tools {
+        app.install_missing_external_tools();
     }
     if select_directory {
         #[cfg(windows)]
@@ -7582,16 +7976,25 @@ fn draw_options_dialog(app: &mut RajaUi, context: &egui::Context) {
             return;
         }
         let max_conn_str = app.max_connections.to_string();
+        let auto_extract_str = if app.auto_extract_zip {
+            "true"
+        } else {
+            "false"
+        };
+        let lang_key = app.language.key();
         match Storage::open(&app.database).and_then(|mut storage| {
             storage.set_setting("download_directory", directory.to_string_lossy().as_ref())?;
-            storage.set_setting("max_connections", &max_conn_str)
+            storage.set_setting("max_connections", &max_conn_str)?;
+            storage.set_setting("auto_extract_zip", auto_extract_str)?;
+            storage.set_setting("language", lang_key)
         }) {
             Ok(()) => {
                 app.default_download_directory = directory.to_string_lossy().into_owned();
                 app.status = format!(
-                    "Saved options: directory=\"{}\", max connections={}.",
+                    "Saved options: directory=\"{}\", max connections={}, auto-extract zip={}.",
                     directory.display(),
-                    app.max_connections
+                    app.max_connections,
+                    app.auto_extract_zip
                 );
                 app.show_options_dialog = false;
             }
@@ -7796,23 +8199,39 @@ fn video_output_template(output: &std::path::Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(format!("{output_base}.%(ext)s")))
 }
 
+#[cfg(test)]
 fn video_extraction_arguments(url: &str, output: &std::path::Path) -> Result<Vec<String>, String> {
-    video_extraction_arguments_for_height(url, output, Some(1080))
+    video_extraction_arguments_with_options(url, output, Some(1080), false)
 }
 
+#[cfg(test)]
 fn video_extraction_arguments_for_height(
     url: &str,
     output: &std::path::Path,
     max_height: Option<u32>,
 ) -> Result<Vec<String>, String> {
+    video_extraction_arguments_with_options(url, output, max_height, false)
+}
+
+fn video_extraction_arguments_with_options(
+    url: &str,
+    output: &std::path::Path,
+    max_height: Option<u32>,
+    embed_subtitles: bool,
+) -> Result<Vec<String>, String> {
     let url = validate_external_url(url)?;
     let output_template = video_output_template(output)?;
+    let container = requested_video_container(output);
+    let is_audio = matches!(container, Some("mp3" | "m4a"));
     let max_height = max_height.unwrap_or(1080);
-    if !(144..=1080).contains(&max_height) {
-        return Err("Video quality must be between 144p and 1080p.".to_owned());
+    if !is_audio && !(144..=2160).contains(&max_height) {
+        return Err("Video quality must be between 144p and 2160p.".to_owned());
     }
-    let format =
-        format!("bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]/best");
+    let format = if is_audio {
+        "bestaudio/best".to_owned()
+    } else {
+        format!("bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]/best")
+    };
     let mut arguments = vec![
         "--ignore-config".to_owned(),
         "--newline".to_owned(),
@@ -7830,7 +8249,7 @@ fn video_extraction_arguments_for_height(
     ];
     // Honour the container the user picked (the Save As extension): without
     // this yt-dlp chooses for itself and usually produces WebM.
-    match requested_video_container(output) {
+    match container {
         Some("mp4") => arguments.extend([
             // Same resolution, but prefer streams that fit MP4 natively
             // (H.264/AV1 + AAC), so no re-encoding is needed.
@@ -7847,7 +8266,30 @@ fn video_extraction_arguments_for_height(
             "--remux-video".to_owned(),
             "mkv".to_owned(),
         ]),
+        Some("mp3") => arguments.extend([
+            "--extract-audio".to_owned(),
+            "--audio-format".to_owned(),
+            "mp3".to_owned(),
+            "--audio-quality".to_owned(),
+            "0".to_owned(),
+        ]),
+        Some("m4a") => arguments.extend([
+            "--extract-audio".to_owned(),
+            "--audio-format".to_owned(),
+            "m4a".to_owned(),
+            "--audio-quality".to_owned(),
+            "0".to_owned(),
+        ]),
         _ => {}
+    }
+    if embed_subtitles && !is_audio {
+        arguments.extend([
+            "--write-subs".to_owned(),
+            "--write-auto-subs".to_owned(),
+            "--sub-langs".to_owned(),
+            "en.*,hi.*,en,hi".to_owned(),
+            "--embed-subs".to_owned(),
+        ]);
     }
     arguments.extend([
         "--output".to_owned(),
@@ -7857,31 +8299,36 @@ fn video_extraction_arguments_for_height(
     Ok(arguments)
 }
 
-/// The container chosen in the Save As name (`.mp4` / `.mkv`), if any.
+/// The container chosen in the Save As name (`.mp4` / `.mkv` / `.mp3` / `.m4a`), if any.
 fn requested_video_container(output: &std::path::Path) -> Option<&'static str> {
     let extension = output.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "mp4" => Some("mp4"),
         "mkv" => Some("mkv"),
+        "mp3" => Some("mp3"),
+        "m4a" => Some("m4a"),
         _ => None,
     }
 }
 
+#[cfg(test)]
 fn video_job_arguments(
     download_id: i64,
     url: &str,
     output: &std::path::Path,
 ) -> Result<Vec<String>, String> {
-    video_job_arguments_for_height(download_id, url, output, Some(1080))
+    video_job_arguments_with_options(download_id, url, output, Some(1080), false)
 }
 
-fn video_job_arguments_for_height(
+fn video_job_arguments_with_options(
     download_id: i64,
     url: &str,
     output: &std::path::Path,
     max_height: Option<u32>,
+    embed_subtitles: bool,
 ) -> Result<Vec<String>, String> {
-    let mut arguments = video_extraction_arguments_for_height(url, output, max_height)?;
+    let mut arguments =
+        video_extraction_arguments_with_options(url, output, max_height, embed_subtitles)?;
     let url = arguments
         .pop()
         .ok_or_else(|| "Video extraction URL is missing.".to_owned())?;
@@ -10152,6 +10599,7 @@ fn main() -> eframe::Result<()> {
         "Raja",
         options,
         Box::new(move |cc| {
+            install_devanagari_fallback_font(&cc.egui_ctx);
             if let Some(inbox_dir) = inbox_watch_dir {
                 let ctx = cc.egui_ctx.clone();
                 std::thread::spawn(move || {
@@ -10192,6 +10640,38 @@ fn main() -> eframe::Result<()> {
 
 const APP_SHIELD_64_RGBA: &[u8] = include_bytes!("raja_ui/app_shield_64.rgba");
 
+fn install_devanagari_fallback_font(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        let candidates = [
+            r"C:\Windows\Fonts\Nirmala.ttf",
+            r"C:\Windows\Fonts\NirmalaUI.ttf",
+            r"C:\Windows\Fonts\NirmalaS.ttf",
+        ];
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.font_data.insert(
+                    "raja_devanagari".to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                );
+                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    family.push("raja_devanagari".to_owned());
+                }
+                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                    family.push("raja_devanagari".to_owned());
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+    }
+}
+
 fn app_window_icon() -> egui::IconData {
     const SIZE: usize = 64;
     let rgba = render_3d_app_icon(SIZE);
@@ -10222,13 +10702,14 @@ fn render_3d_app_icon(size: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadCategory, ProgressSample, VideoStreams, browser_suggested_filename,
+        DownloadCategory, ProgressSample, UiLanguage, VideoStreams, browser_suggested_filename,
         content_disposition_file_name, explain_engine_error, explain_ytdlp_error, finished_timing,
         format_duration, last_attempt_label, lossy_lines, parse_launch_url, parse_server_url_line,
         parse_video_error_line, parse_video_output_line, parse_video_progress_line,
         parse_video_size_line, queueable_download_ids, suggested_filename, time_left_label,
         transfer_rate_label, use_saved_video_info, video_extraction_arguments,
-        video_extraction_arguments_for_height, video_job_arguments, video_output_template,
+        video_extraction_arguments_for_height, video_extraction_arguments_with_options,
+        video_job_arguments, video_output_template,
     };
     use raja_core::storage::DownloadSummary;
     use std::ffi::OsString;
@@ -10312,6 +10793,87 @@ mod tests {
                 r"C:\My Videos\clip.%(ext)s",
                 "https://example.com/watch?v=clip"
             ]
+        );
+    }
+
+    #[test]
+    fn video_extraction_arguments_support_1440p_and_4k_heights() {
+        let args_4k = video_extraction_arguments_for_height(
+            "https://example.com/watch?v=clip4k",
+            Path::new(r"C:\My Videos\clip4k.mkv"),
+            Some(2160),
+        )
+        .unwrap();
+        assert!(
+            args_4k
+                .contains(&"bestvideo[height<=2160]+bestaudio/best[height<=2160]/best".to_owned())
+        );
+        let args_2k = video_extraction_arguments_for_height(
+            "https://example.com/watch?v=clip2k",
+            Path::new(r"C:\My Videos\clip2k.mp4"),
+            Some(1440),
+        )
+        .unwrap();
+        assert!(
+            args_2k
+                .contains(&"bestvideo[height<=1440]+bestaudio/best[height<=1440]/best".to_owned())
+        );
+        assert!(
+            video_extraction_arguments_for_height(
+                "https://example.com/watch?v=clip8k",
+                Path::new(r"C:\My Videos\clip8k.mp4"),
+                Some(4320),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn video_extraction_supports_audio_only_mp3_m4a_and_subtitles() {
+        let mp3_args = video_extraction_arguments_with_options(
+            "https://example.com/watch?v=song",
+            Path::new(r"C:\My Music\song.mp3"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(mp3_args.contains(&"bestaudio/best".to_owned()));
+        assert!(mp3_args.contains(&"--extract-audio".to_owned()));
+        assert!(mp3_args.contains(&"mp3".to_owned()));
+        assert!(!mp3_args.contains(&"--embed-subs".to_owned()));
+
+        let m4a_args = video_extraction_arguments_with_options(
+            "https://example.com/watch?v=song",
+            Path::new(r"C:\My Music\song.m4a"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(m4a_args.contains(&"m4a".to_owned()));
+
+        let sub_args = video_extraction_arguments_with_options(
+            "https://example.com/watch?v=talk",
+            Path::new(r"C:\My Videos\talk.mp4"),
+            Some(1080),
+            true,
+        )
+        .unwrap();
+        assert!(sub_args.contains(&"--embed-subs".to_owned()));
+        assert!(sub_args.contains(&"en.*,hi.*,en,hi".to_owned()));
+    }
+
+    #[test]
+    fn ui_language_round_trips_and_translates_categories() {
+        assert_eq!(UiLanguage::from_key("hi"), UiLanguage::Hindi);
+        assert_eq!(UiLanguage::from_key("en"), UiLanguage::English);
+        assert_eq!(UiLanguage::from_key("unknown"), UiLanguage::English);
+        assert_eq!(
+            DownloadCategory::Video.label_in(UiLanguage::Hindi),
+            "वीडियो"
+        );
+        assert_eq!(
+            DownloadCategory::All.label_in(UiLanguage::English),
+            "All Downloads"
         );
     }
 
